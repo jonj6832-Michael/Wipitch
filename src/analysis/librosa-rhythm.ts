@@ -13,6 +13,7 @@ export async function detectLibrosaRhythm(request: RhythmRequest): Promise<Rhyth
 		onsetProminence: String(request.onsetProminence),
 		confirmationThreshold: String(request.confirmationThreshold),
 		instrumentProfile: request.instrumentProfile === 'rhythm' ? 'rhythm' : 'melody',
+		riseTimeMs: String(request.riseTimeMs ?? (request.instrumentProfile === 'rhythm' ? 32 : 130)),
 	});
 	const url = `/__analysis/librosa-rhythm?${params}`;
 	const send = () => fetch(url, {

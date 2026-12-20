@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Reference Chord Timeline",
+  "type": "object",
+  "required": ["schemaVersion", "kind", "timeUnit", "rows", "summary"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "kind": { "const": "chordTimeline" },
+    "timeUnit": { "const": "seconds" },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["startSec", "endSec", "pitchClasses", "pitchNames", "chord", "confidence"],
+        "properties": {
+          "startSec": { "type": "number", "minimum": 0 },
+          "endSec": { "type": "number", "minimum": 0 },
+          "pitchClasses": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 11 } },
+          "pitchNames": { "type": "array", "items": { "type": "string" } },
+          "chord": { "type": ["string", "null"] },
+          "confidence": { "enum": ["high", "low", null] }
+        },
+        "additionalProperties": false
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["rowCount"],
+      "properties": { "rowCount": { "type": "integer", "minimum": 0 } },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

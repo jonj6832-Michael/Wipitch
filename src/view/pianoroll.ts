@@ -44,6 +44,7 @@ export class PianoRollView {
 
 	private keyboardLayout = '';
 	private pressedMidi: number | null = null;
+	private referenceA4Hz = 440;
 	setPressedMidi(midi: number | null) {
 		this.pressedMidi = midi;
 		for (const key of this.keyboard.querySelectorAll<HTMLElement>('.piano-key')) {
@@ -65,16 +66,22 @@ export class PianoRollView {
 		this.ctx = canvas.getContext('2d')!;
 	}
 
+	setReferenceA4Hz(a4Hz: number) {
+		if (!Number.isFinite(a4Hz) || a4Hz <= 0 || a4Hz === this.referenceA4Hz) return;
+		this.referenceA4Hz = a4Hz;
+		if (this.track) this.setTrack(this.track);
+	}
+
 	setTrack(track: PitchTrack) {
 		this.track = track;
-		this.fineMidi = upsample(track.f0.map(hzToMidi));
+		this.fineMidi = upsample(track.f0.map(hz => hzToMidi(hz, this.referenceA4Hz)));
 		this.fineVoiced = upsampleVoiced(track.voiced);
 
 		// 用發聲格子的分位數決定縱軸範圍，不用最大最小值——
 		// 偵測難免有少數離群值，用極值會讓畫面縮得很小。
 		const midis: number[] = [];
 		for (let i = 0; i < track.length; i++) {
-			if (track.voiced[i]) midis.push(hzToMidi(track.f0[i]));
+			if (track.voiced[i]) midis.push(hzToMidi(track.f0[i], this.referenceA4Hz));
 		}
 		if (!midis.length) { this.setPitchRange(48, 72); return; }
 		midis.sort((a, b) => a - b);
@@ -478,7 +485,7 @@ export class PianoRollView {
 			} else {
 				if (!track.voiced[i]) { drawing = false; previous = null; continue; }
 				t = frameTime(i);
-				midi = hzToMidi(track.f0[i]) + (curves ? curves.pitch[i * CURVE_SUB] : 0);
+				midi = hzToMidi(track.f0[i], this.referenceA4Hz) + (curves ? curves.pitch[i * CURVE_SUB] : 0);
 			}
 			const outTime = srcToOut(t);
 			const x = view.timeToX(outTime), y = this.midiToY(midi, h);

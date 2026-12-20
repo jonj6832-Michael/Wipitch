@@ -13,12 +13,19 @@ assert.equal(deserialize(text, 48000, 125).curves.pitch[20], .25);
 const multiAnchorText = serialize(curves, 'song.wav', audioPath, 48000, 2, 0, {
 	name: 'reference.wav', gainDb: 0, muted: false, offsetSec: 0,
 	beatAnchorSec: 3, beatAnchorSecs: [1, 3], tempoTolerancePercent: 8,
+	beatAnchorCalibrations: [{ timeSec:1, score:.81 }, { timeSec:3, score:.72 }],
 	instrumentProfile:'melody',
+	referenceTuningCents: 12.5,
+	referenceGrabRiseDb: 12,
 	onsetProminenceThreshold: 0.75, beatConfirmationThreshold: 0.62,
 });
 assert.deepEqual(deserialize(multiAnchorText, 48000, 125).background?.beatAnchorSecs, [1, 3]);
+assert.deepEqual(deserialize(multiAnchorText, 48000, 125).background?.beatAnchorCalibrations,
+	[{ timeSec:1, score:.81 }, { timeSec:3, score:.72 }]);
 assert.equal(deserialize(multiAnchorText, 48000, 125).background?.tempoTolerancePercent, 8);
 assert.equal(deserialize(multiAnchorText,48000,125).background?.instrumentProfile,'melody');
+assert.equal(deserialize(multiAnchorText,48000,125).background?.referenceTuningCents,12.5);
+assert.equal(deserialize(multiAnchorText,48000,125).background?.referenceGrabRiseDb,12);
 assert.equal(deserialize(multiAnchorText, 48000, 125).background?.onsetProminenceThreshold, 0.75);
 assert.equal(deserialize(multiAnchorText, 48000, 125).background?.beatConfirmationThreshold, 0.62);
 

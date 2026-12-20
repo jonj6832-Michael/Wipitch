@@ -40,6 +40,7 @@ export class GuideModeView {
 	private progress: HTMLElement;
 	private steps: HTMLElement;
 	private actionButton: HTMLButtonElement;
+	private backButton: HTMLButtonElement;
 	private nextButton: HTMLButtonElement;
 	private skipButton: HTMLButtonElement;
 	private finishButton: HTMLButtonElement;
@@ -58,17 +59,25 @@ export class GuideModeView {
 		this.progress = root.querySelector('#guide-progress')!;
 		this.steps = root.querySelector('#guide-steps')!;
 		this.actionButton = root.querySelector<HTMLButtonElement>('#guide-action')!;
+		this.backButton = root.querySelector<HTMLButtonElement>('#guide-back')!;
 		this.nextButton = root.querySelector<HTMLButtonElement>('#guide-next')!;
 		this.skipButton = root.querySelector<HTMLButtonElement>('#guide-skip')!;
 		this.finishButton = root.querySelector<HTMLButtonElement>('#guide-finish')!;
 		this.closeButton = root.querySelector<HTMLButtonElement>('#guide-close')!;
 
 		this.actionButton.addEventListener('click', () => { void this.runAction(); });
+		this.backButton.addEventListener('click', () => this.previous());
 		this.nextButton.addEventListener('click', () => this.next());
 		this.skipButton.addEventListener('click', () => this.skipOptional());
 		this.finishButton.addEventListener('click', () => this.close());
 		this.closeButton.addEventListener('click', () => this.close());
 		this.dialog.addEventListener('cancel', () => this.stopPolling());
+		this.dialog.addEventListener('keydown', event => {
+			if (event.altKey && event.key === 'ArrowLeft' && !this.isEditingField(event.target)) {
+				event.preventDefault();
+				this.previous();
+			}
+		});
 	}
 
 	open() {
@@ -110,6 +119,7 @@ export class GuideModeView {
 		this.actionButton.hidden = !step.action;
 		this.actionButton.textContent = step.actionLabel ?? '執行';
 		this.actionButton.disabled = !step.action;
+		this.backButton.disabled = this.current === 0;
 		this.skipButton.hidden = !step.optional;
 		this.finishButton.hidden = step.id !== 'next-range';
 		this.nextButton.hidden = step.id === 'next-range';
@@ -160,6 +170,13 @@ export class GuideModeView {
 		this.render();
 	}
 
+	private previous() {
+		if (this.current === 0) return;
+		this.current--;
+		this.skipReferenceStepsBackwardIfNeeded();
+		this.render();
+	}
+
 	private skipOptional() {
 		const step = this.stepsForRun[this.current];
 		if (!step.optional) return;
@@ -172,6 +189,16 @@ export class GuideModeView {
 		if (this.options.hasReferenceAudio()) return;
 		const referenceSteps = new Set<GuideStepId>(['anchor', 'meter', 'bpm', 'beats']);
 		while (referenceSteps.has(this.stepsForRun[this.current]?.id)) this.current++;
+	}
+
+	private skipReferenceStepsBackwardIfNeeded() {
+		if (this.options.hasReferenceAudio()) return;
+		const referenceSteps = new Set<GuideStepId>(['anchor', 'meter', 'bpm', 'beats']);
+		while (referenceSteps.has(this.stepsForRun[this.current]?.id)) this.current--;
+	}
+
+	private isEditingField(target: EventTarget | null): boolean {
+		return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement;
 	}
 
 	private startPolling() {

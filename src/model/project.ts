@@ -70,12 +70,22 @@ export interface BackgroundSettings {
 	beatAnchorSec?: number | null;
 	/** 多錨點格式；beatAnchorSec 保留供舊版專案相容。 */
 	beatAnchorSecs?: number[];
+	/** 每個人工確認錨點的起音可信分數，供後續拍點門檻校準。 */
+	beatAnchorCalibrations?: { timeSec: number; score: number }[];
 	tempoBpm?: number;
 	tempoMeter?: string;
 	tempoTolerancePercent?: number;
 	instrumentProfile?: 'rhythm' | 'melody';
+	melodyRiseMs?: number;
+	rhythmRiseMs?: number;
 	onsetProminenceThreshold?: number;
+	referencePeakSlopeThreshold?: number;
+	/** vNext：抓拍所需最低峰值差（dB）；實際 dB/s 依邊界過渡時間換算。 */
+	referenceGrabRiseDb?: number;
 	beatConfirmationThreshold?: number;
+	referenceHarmonyEnabled?: boolean;
+	/** 由參考音軌框選片段估算的 A4 相對 440Hz 偏移。 */
+	referenceTuningCents?: number;
 	barStartsSec?: number[];
 	virtualBarStartsSec?: number[];
 	beatRecords?: ReferenceBeatRecord[];

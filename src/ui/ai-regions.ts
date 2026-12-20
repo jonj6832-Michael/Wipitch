@@ -3,7 +3,7 @@ import { Curves } from '../model/curves';
 export class AIRegionOverlay {
  private root:HTMLDivElement;
  private manualBox:HTMLDivElement;
- private items=new Map<number,{box:HTMLDivElement;check:HTMLInputElement;formant:HTMLInputElement;formantOut:HTMLOutputElement;pendingEnabled:null|boolean;pendingEdited:null|boolean}>();
+ private items=new Map<number,{box:HTMLDivElement;check:HTMLInputElement;negativeType:HTMLSelectElement;formant:HTMLInputElement;formantOut:HTMLOutputElement;pendingEnabled:null|boolean;pendingEdited:null|boolean}>();
  private range={lo:0,hi:1};
  private height=1;
  constructor(parent:HTMLElement,private change:(r:AIRegion,enabled:boolean,offset:number,formantOffset:number)=>Promise<void>,
@@ -33,18 +33,23 @@ export class AIRegionOverlay {
     const tools=document.createElement('div');tools.className='ai-region-tools';
     const label=document.createElement('label');const check=document.createElement('input');check.type='checkbox';check.setAttribute('aria-label',`${region.kind==='onset'?'起音':region.kind==='drift'?'長音':'音高'}修正`);
     const mark=document.createElement('span');mark.className='ai-region-edited-mark';mark.textContent='●';mark.title='此區域已人工修改';mark.setAttribute('aria-label','已人工修改');label.append(check,mark);
-    tools.append(label);
+    const negativeType=document.createElement('select');negativeType.className='ai-region-negative-type';negativeType.setAttribute('aria-label','取消 AI 修正的原因');
+    negativeType.add(new Option('取消修正','rejected'));negativeType.add(new Option('不需修改','not-needed'));tools.append(label,negativeType);
     const formantBox=document.createElement('label');formantBox.className='ai-region-formant';formantBox.title='左右拖曳調整此區域的 Formant';
     const formantLabel=document.createElement('span');formantLabel.textContent='F';
     const formant=document.createElement('input');formant.type='range';formant.min='-12';formant.max='12';formant.step='.1';formant.setAttribute('aria-label','此 AI 修正區域的 Formant');
     const formantOut=document.createElement('output');formantBox.append(formantLabel,formant,formantOut);
     box.append(tools,formantBox);box.tabIndex=0;box.setAttribute('role','group');
     box.setAttribute('aria-label','AI 修正區域；上下拖曳調整音高，底部滑桿調整 Formant');
-    this.root.appendChild(box);item={box,check,formant,formantOut,pendingEnabled:null,pendingEdited:null};this.items.set(region.id,item);
+    this.root.appendChild(box);item={box,check,negativeType,formant,formantOut,pendingEnabled:null,pendingEdited:null};this.items.set(region.id,item);
     check.addEventListener('change',()=>{
      const enabled=check.checked,offset=enabled?region.offset:0,formantOffset=enabled?region.formantOffset:0;
+     if(!enabled)region.feedbackType=negativeType.value==='not-needed'?'not-needed':'rejected';
      item!.pendingEnabled=enabled;item!.pendingEdited=false;this.preview?.(region,enabled,offset,formantOffset);
      void this.change(region,enabled,offset,formantOffset).finally(()=>{item!.pendingEnabled=item!.pendingEdited=null;this.preview?.(null);});
+    });
+    negativeType.addEventListener('change',()=>{
+     if(!region.enabled)region.feedbackType=negativeType.value==='not-needed'?'not-needed':'rejected';
     });
     formant.addEventListener('input',()=>{
      const value=Number.parseFloat(formant.value)||0;formantOut.textContent=`${value>=0?'+':''}${value.toFixed(1)}`;
@@ -88,6 +93,8 @@ export class AIRegionOverlay {
    Object.assign(item.box.style,{left:`${left}px`,width:`${Math.max(2,right-left)}px`,top:'0px',height:`${height}px`});
    const enabled=item.pendingEnabled??region.enabled,edited=item.pendingEdited??region.edited;
    item.check.checked=enabled;item.check.disabled=locked;
+   item.negativeType.hidden=enabled;item.negativeType.disabled=locked||enabled;
+   item.negativeType.value=region.feedbackType==='not-needed'?'not-needed':'rejected';
    if(document.activeElement!==item.formant)item.formant.value=String(region.formantOffset);
    item.formant.disabled=locked||!enabled;item.formantOut.textContent=`${region.formantOffset>=0?'+':''}${region.formantOffset.toFixed(1)}`;
    item.box.classList.toggle('disabled',locked||!enabled);

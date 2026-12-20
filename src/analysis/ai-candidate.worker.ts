@@ -25,7 +25,7 @@ self.onmessage = (event: MessageEvent) => {
 			return;
 		}
 		if (data.type !== 'analyse' || !curves || !midi || !voiced || !key) throw new Error('AI 分析 Worker 尚未初始化');
-		const notes = contextCorrectionNotes(curves, midi, voiced, key, data.range);
+		const notes = contextCorrectionNotes(curves, midi, voiced, key, data.range, data.audio);
 		postMessage({ type: 'result', id: data.id, notes });
 	} catch (error) {
 		postMessage({ type: 'error', id: data.id, error: error instanceof Error ? error.message : String(error) });

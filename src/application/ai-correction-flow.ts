@@ -20,6 +20,7 @@ export interface CorrectionInput {
 	level: number;
 	settings: AISettings;
 	referenceRhythm?: ReferenceRhythm;
+	referenceHarmonyEnabled?: boolean;
 	/** 0 = 引擎已保留原音色；大於 0 時 AI 以反向 Formant 曲線抵銷移調造成的音色位移。 */
 	formantFollow?: number;
 }
@@ -81,7 +82,8 @@ export class AICorrectionFlow {
 			d.pausePlayback();
 			// 開始時固定設定與曲線；服務等待期間不重新讀取 UI。
 			const snapshot = { ...input, curves: input.curves.clone(), range: { ...input.range },
-				segments: input.segments?.map(segment => ({ ...segment })), settings: { ...input.settings } };
+				segments: input.segments?.map(segment => ({ ...segment })), settings: { ...input.settings,
+					audio: input.settings.audio ? { ...input.settings.audio } : undefined } };
 			const { curves: before, midi, voiced, key, range, level, settings } = snapshot;
 			if (!Number.isFinite(range.start) || !Number.isFinite(range.end) || range.end <= range.start) throw new Error('請先設定有效的檢測範圍');
 			const ranges = snapshot.segments?.length ? snapshot.segments : [range];
@@ -96,7 +98,7 @@ export class AICorrectionFlow {
 					notify({ message: `平行分析 ${done} / ${total} 段`, label: '平行分析修正候選', fraction: total ? done / total : 0, cancellable: true });
 				});
 			} else {
-				notes = ranges.flatMap(segment => contextCorrectionNotes(before, midi, voiced, key, segment))
+				notes = ranges.flatMap(segment => contextCorrectionNotes(before, midi, voiced, key, segment, settings.audio))
 					.sort((a, b) => a.from - b.from).map((note, id) => ({ ...note, id }));
 			}
 			if (controller.signal.aborted) throw new Error('AI 修正已取消，未套用變更');
@@ -119,18 +121,18 @@ export class AICorrectionFlow {
 			}, fetch);
 			if (controller.signal.aborted) throw new Error('AI 修正已取消，未套用變更');
 			let result = applyCorrection(before, notes, decisions, key, level, voiced,
-				settings.provider === 'rules' ? 'sensitivity' : 'strength', snapshot.formantFollow ?? 0);
+				settings.provider === 'rules' ? 'sensitivity' : 'strength', snapshot.formantFollow ?? 0, settings.audio);
 			if (!result.count || d.sameCurves(before, result.curves)) { finishLabel = '沒有套用修正'; return { status: 'unchanged' }; }
 			// 黃框完全由原本 AI 結果決定；參考和弦只能改變已入選框內的目標。
 			const regions = notes.filter(n => {
 				for (let i = n.from; i < n.to; i++) if (result.curves.pitch[i] !== before.pitch[i]) return true;
 				return false;
 			});
-			const directed = applyReferenceHarmony(regions, before, snapshot.referenceRhythm);
+			const directed = snapshot.referenceHarmonyEnabled === false ? regions : applyReferenceHarmony(regions, before, snapshot.referenceRhythm);
 			for (const note of directed) {
 				if (!note.referenceDirection || note.referenceDirection === 'none') continue;
 				const adjusted = applyCorrection(before, [note], [{ id: note.id, targetMidi: note.defaultTarget }],
-					key, level, voiced, settings.provider === 'rules' ? 'sensitivity' : 'strength', snapshot.formantFollow ?? 0);
+					key, level, voiced, settings.provider === 'rules' ? 'sensitivity' : 'strength', snapshot.formantFollow ?? 0, settings.audio);
 				// 無有效替代修正時保留原本結果，不能讓參考和弦消除黃框。
 				if (!adjusted.count || !adjusted.curves.pitch.subarray(note.from, note.to)
 					.some((value, index) => value !== before.pitch[note.from + index])) continue;

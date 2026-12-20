@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { inspectLocalAudio, pickAudioPath, streamLocalAudio } from './local-audio.mjs';
 const require = createRequire(import.meta.url);
+const feedbackFolders={accepted:'直接接受',rejected:'取消修正','not-needed':'不需修改',adjusted:'人工調整'};
 export function trainingServer() {
  const token = randomUUID(); let queue = Promise.resolve(); let activeAsset = null;
  const enqueue = job => { const pending = queue.then(job); queue = pending.catch(() => {}); return pending; };
@@ -22,7 +23,7 @@ export function trainingServer() {
 	   if (!loopback || !host || !/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host) || (req.headers.origin && req.headers.origin !== `http://${host}`) || (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site']))) return reply(403, { error: '僅允許本機同來源存取' });
 	   if (req.method === 'GET' && req.url === '/config') return reply(200, { token,
 	    capabilities:{pickAudio:['darwin','win32'].includes(process.platform),readAudio:true,writeAudio:true,projectFiles:true} });
-   if (req.method !== 'POST' || !['/stage', '/store-rejected', '/reset', '/commit', '/library', '/model', '/pick-audio', '/read-audio', '/write-audio', '/find-project', '/write-project'].includes(req.url) || req.headers['x-training-token'] !== token) return reply(403, { error: '無效的儲存請求' });
+   if (req.method !== 'POST' || !['/stage', '/store-feedback', '/store-rejected', '/reset', '/commit', '/library', '/model', '/pick-audio', '/read-audio', '/write-audio', '/find-project', '/write-project'].includes(req.url) || req.headers['x-training-token'] !== token) return reply(403, { error: '無效的儲存請求' });
    try {
     const chunks = []; let bytes = 0;
     for await (const chunk of req) { bytes += chunk.length; if (bytes > 512 * 1024 * 1024) throw new Error('單筆訓練資料超過 512 MiB 傳輸限制，未截短保存'); chunks.push(chunk); }
@@ -101,20 +102,20 @@ export function trainingServer() {
        await mkdir(staging, { recursive: true });
        for (const name of await readdir(staging)) await rm(path.join(staging, name), { recursive: true, force: true });
        activeAsset = assetId;
-       return { count: 0, categories: { manual: 0, adjusted: 0, rejected: 0 } };
+       return { count: 0, categories: { manual: 0, accepted: 0, adjusted: 0, rejected: 0, notNeeded: 0 } };
       }
       if (activeAsset !== assetId) throw new Error('暫存工作階段已變更，請重新開啟音檔');
       const from = path.join(staging, assetId);
       let names;
-      try { names = await readdir(from); } catch (error) { if (error.code === 'ENOENT') return { count: 0, categories: { manual: 0, adjusted: 0, rejected: 0 } }; throw error; }
-      let moved = 0; const categories = { manual: 0, adjusted: 0, rejected: 0 };
+      try { names = await readdir(from); } catch (error) { if (error.code === 'ENOENT') return { count: 0, categories: { manual: 0, accepted: 0, adjusted: 0, rejected: 0, notNeeded: 0 } }; throw error; }
+      let moved = 0; const categories = { manual: 0, accepted: 0, adjusted: 0, rejected: 0, notNeeded: 0 };
       for (const name of names) {
        if (!/^[a-f0-9-]{36}$/.test(name)) continue;
        const src = path.join(from, name);
        const record=JSON.parse(await readFile(path.join(src,'record.json'),'utf8'));
        const feedback=record.feedbackType;
-       const category=feedback==='adjusted'?'adjusted':feedback==='rejected'?'rejected':'manual';
-       const destinationRoot=feedback==='rejected'||feedback==='adjusted' ? path.join(root,'AI修正調整',feedback==='rejected'?'取消修正':'人工調整') : root;
+       const category=feedback==='accepted'?'accepted':feedback==='adjusted'?'adjusted':feedback==='rejected'?'rejected':feedback==='not-needed'?'notNeeded':'manual';
+       const destinationRoot=feedbackFolders[feedback] ? path.join(root,'AI修正調整',feedbackFolders[feedback]) : root;
        const dest=path.join(destinationRoot,assetId,name);
        await mkdir(path.dirname(dest), { recursive: true });
        let exists = false;
@@ -131,8 +132,9 @@ export function trainingServer() {
      return reply(200, result);
     }
     if (data.metadata?.kind !== 'manual-pitch' || !(data.metadata.clip?.duration > 0 && Number.isFinite(data.metadata.clip.duration))) throw new Error('無效的訓練資料');
-    if(data.metadata.feedbackType && !['rejected','adjusted'].includes(data.metadata.feedbackType)) throw new Error('無效的 AI 回饋類別');
+    if(data.metadata.feedbackType && !['accepted','rejected','not-needed','adjusted'].includes(data.metadata.feedbackType)) throw new Error('無效的 AI 回饋類別');
     if(req.url === '/store-rejected' && data.metadata.feedbackType !== 'rejected') throw new Error('只有取消 AI 修正資料可以直接存入正式資料庫');
+    if(req.url === '/store-feedback' && !['accepted','rejected','not-needed'].includes(data.metadata.feedbackType)) throw new Error('只有已完成的 AI 回饋可以直接存入正式資料庫');
     const edit = data.metadata.editRange;
     if (!edit || !Number.isFinite(edit.start) || !Number.isFinite(edit.end) || edit.end < edit.start) throw new Error('缺少有效的修改範圍');
     if (edit.end - edit.start > 5) throw new Error('修改範圍超過 5 秒，不儲存訓練資料');
@@ -140,8 +142,8 @@ export function trainingServer() {
     if (typeof assetId !== 'string' || !/^[a-f0-9-]{36}$/.test(assetId)) throw new Error('無效的素材識別碼');
     const id = data.metadata.recordId ?? randomUUID();
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw new Error('無效的操作識別碼');
-    const directRejected = req.url === '/store-rejected';
-    const folder = directRejected ? path.join(root, 'AI修正調整', '取消修正', assetId) : path.join(staging, assetId);
+    const directFeedback = req.url === '/store-rejected' || req.url === '/store-feedback';
+    const folder = directFeedback ? path.join(root, 'AI修正調整', feedbackFolders[data.metadata.feedbackType], assetId) : path.join(staging, assetId);
     const temp = path.join(folder, `.pending-${id}`), dest = path.join(folder, id);
     const job = async () => {
      if (activeAsset !== assetId) throw new Error('暫存工作階段已變更，請重新開啟音檔');

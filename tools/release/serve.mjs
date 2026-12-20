@@ -142,7 +142,8 @@ createServer(async (req, res) => {
 			'--anchor-sec', requestUrl.searchParams.get('anchorSec') || '0', '--bpm', requestUrl.searchParams.get('bpm') || '120', '--meter', meter,
 			'--bpm-tolerance',requestUrl.searchParams.get('bpmTolerance')||'0.05','--onset-prominence',requestUrl.searchParams.get('onsetProminence')||'0.65',
 			'--confirmation-threshold',requestUrl.searchParams.get('confirmationThreshold')||'0.58',
-			'--instrument-profile',requestUrl.searchParams.get('instrumentProfile')==='rhythm'?'rhythm':'melody']);
+			'--instrument-profile',requestUrl.searchParams.get('instrumentProfile')==='rhythm'?'rhythm':'melody',
+			'--rise-time-ms',requestUrl.searchParams.get('riseTimeMs')||(requestUrl.searchParams.get('instrumentProfile')==='rhythm'?'32':'130')]);
 		return;
 	}
 	if (requestUrl.pathname === '/__analysis/librosa-chords') {

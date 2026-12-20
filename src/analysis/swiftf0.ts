@@ -30,12 +30,12 @@ export interface PitchTrack {
 }
 
 /** Hz → MIDI 音高號碼（連續值，不取整） */
-export function hzToMidi(hz: number): number {
-	return 69 + 12 * Math.log2(hz / 440);
+export function hzToMidi(hz: number, a4Hz = 440): number {
+	return 69 + 12 * Math.log2(hz / a4Hz);
 }
 
-export function midiToHz(midi: number): number {
-	return 440 * Math.pow(2, (midi - 69) / 12);
+export function midiToHz(midi: number, a4Hz = 440): number {
+	return a4Hz * Math.pow(2, (midi - 69) / 12);
 }
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];

@@ -6,6 +6,14 @@ try {
 	const page = await browser.newPage();
 	await page.goto('http://127.0.0.1:5180/', { waitUntil: 'domcontentloaded' });
 	const result = await page.evaluate(async () => {
+		document.querySelector('#training-library-open')?.click();
+		const trainingLibrary = document.querySelector('#training-library');
+		const trainingFilters = {
+			labels: [...trainingLibrary.querySelectorAll('.library-filter-grid > label')].map(label => label.firstChild.textContent.trim()),
+			specialOptions: [...trainingLibrary.querySelector('[data-filter="special"]').options].map(option => option.textContent),
+			filterCount: trainingLibrary.querySelectorAll('[data-filter]').length,
+		};
+		trainingLibrary.querySelector('[data-close]').click();
 		const helpHtml = await fetch('/help.html').then(response => response.text());
 		const appLayout = {
 			toolsAfterKey: document.querySelector('#key-filter-control')?.nextElementSibling?.id === 'lane-bar',
@@ -50,6 +58,7 @@ try {
 		const panelEvents = [];
 		const header = new HeaderPanelView(host.querySelector('header'), { selectAudio: () => panelEvents.push('file'), openAudio: () => panelEvents.push('open'), exportWav: () => panelEvents.push('export'), overwriteOriginal:()=>panelEvents.push('overwrite'), saveProject: () => panelEvents.push('save'), openProject: () => panelEvents.push('project'), setFormantFollow: value => panelEvents.push(`mode:${value}`) });
 		header.setBuildVersion('建置 fixture'); header.setStatus('ready'); header.setHint('hint'); header.setBackgroundProgress('背景精算 50%'); header.setFormantFollow(1);
+		header.setActions({ canOpenAudio: true, audioLoaded: true, canOpenProject: true, canExport: true, canOverwrite: true, canSave: true });
 		host.querySelector('#open-audio').click(); host.querySelector('#export').click(); host.querySelector('#overwrite-original').click(); host.querySelector('#save').click(); host.querySelector('#mode-instrument').click();
 		const aiEvents = [];
 		const aiToolbar = new AIToolbarView(host.querySelector('#ai-toolbar'), { openSettings: () => aiEvents.push('settings'), changeStrength: value => aiEvents.push(`strength:${value}`), correct: () => aiEvents.push('correct'), discard: () => aiEvents.push('discard'), complete: () => aiEvents.push('complete'), cancel: () => aiEvents.push('cancel') });
@@ -105,17 +114,17 @@ try {
 		formantSlider.dispatchEvent(new Event('input', { bubbles: true })); formantSlider.dispatchEvent(new Event('change', { bubbles: true }));
 		await new Promise(resolve => setTimeout(resolve, 0));
 		return {
-			appLayout,
+			appLayout, trainingFilters,
 			events, label: host.querySelector('#shift-out').textContent, selection: host.querySelector('#sel-info').textContent,
 			gainVisible: !host.querySelector('[data-lane="gain"]').hidden, pitchVisible: !host.querySelector('[data-lane="pitch"]').hidden,
 			laneEvents, chipCount: host.querySelectorAll('.lane-chip').length, pen: host.querySelector('#pitch').classList.contains('pen'), activeGain: host.querySelector('[data-pick="gain"]').classList.contains('on'),
 			transportEvents, playText: host.querySelector('#play').textContent, loopOn: host.querySelector('#loop-btn').classList.contains('on'), followOn: host.querySelector('#follow-btn').classList.contains('on'), clock: host.querySelector('#clock').textContent,
-			referenceEvents, referenceName: host.querySelector('#bg-name').textContent, referenceMuted: host.querySelector('#bg-mute').classList.contains('on'), referenceGain: host.querySelector('#bg-vol-out').textContent, referenceOffset: host.querySelector('#bg-offset').value,
+			referenceEvents, referenceName: host.querySelector('#bg-name').textContent, referenceFileText: host.querySelector('#bg-file-text').textContent, referenceMuted: host.querySelector('#bg-mute').classList.contains('on'), referenceGain: host.querySelector('#bg-vol-out').textContent, referenceOffset: host.querySelector('#bg-offset').value,
 			zoomEvents, overlayEvents, formantValue: overlayHost.querySelector('.ai-region-formant output').textContent,
 			manualBox: { hidden: manualBox.hidden, left: manualBox.style.left, width: manualBox.style.width, pointerEvents: getComputedStyle(manualBox).pointerEvents },
 			panelEvents, aiEvents, optionEvents, globalEvents, detectionEvents,
 			workspaceEvents, workspace: workspace.current, workspaceData: document.body.dataset.workspace, storedWorkspace: localStorage.getItem('wipitch.workspace-layout.v1'),
-			headerStatus: host.querySelector('#status').textContent, headerMode: host.querySelector('#mode-instrument').classList.contains('on'), aiStatus: host.querySelector('#ai-status').textContent, aiBusy: host.querySelector('#ai-correct').getAttribute('aria-busy'), keyLabel: editorOptions.keyLabel, penEnabled: editorOptions.pen.enabled, ramp: host.querySelector('#ramp').value, detectionStatus: host.querySelector('#detection-status').textContent, reportSummary: host.querySelector('#load-timings summary').textContent,
+			headerStatus: host.querySelector('#status').textContent, headerAudioText: host.querySelector('#open-audio').textContent, headerMode: host.querySelector('#mode-instrument').classList.contains('on'), aiStatus: host.querySelector('#ai-status').textContent, aiBusy: host.querySelector('#ai-correct').getAttribute('aria-busy'), keyLabel: editorOptions.keyLabel, penEnabled: editorOptions.pen.enabled, ramp: host.querySelector('#ramp').value, detectionStatus: host.querySelector('#detection-status').textContent, reportSummary: host.querySelector('#load-timings summary').textContent,
 		};
 	});
 	assert.equal(result.appLayout.toolsAfterKey, true); assert.equal(result.appLayout.laneButtonsRemoved, true);
@@ -123,6 +132,9 @@ try {
 	assert.equal(result.appLayout.helpPath, '/help.html'); assert.equal(result.appLayout.helpIsLocal, true);
 	assert.equal(result.appLayout.workspaceSelector, true);
 	assert.equal(result.appLayout.beatClearAfterAnchor, true); assert.equal(result.appLayout.beatClearDisabledInitially, true);
+	assert.equal(result.trainingFilters.filterCount, 8);assert.ok(result.trainingFilters.labels.includes('特殊條件'));
+	assert.ok(result.trainingFilters.specialOptions.includes('大幅修正（最大 ≥ 50 cents）'));
+	assert.ok(result.trainingFilters.specialOptions.includes('只修改部分曲線'));
 	assert.deepEqual(result.events, ['preview:shift:2', 'commit:shift:2']);
 	assert.equal(result.label, '+2.00 半音'); assert.equal(result.selection, '1.00 ~ 2.00');
 	assert.equal(result.gainVisible, true); assert.equal(result.pitchVisible, false);
@@ -131,11 +143,12 @@ try {
 	assert.deepEqual(result.transportEvents, ['play', 'stop', 'loop', 'follow']);
 	assert.equal(result.playText, '‖'); assert.equal(result.loopOn, true); assert.equal(result.followOn, true); assert.equal(result.clock, '1:23.456');
 	assert.deepEqual(result.referenceEvents, ['mute', 'remove', 'gain:-6', 'offset:0.035']);
+	assert.equal(result.referenceFileText, '更換參考音軌');
 	assert.equal(result.referenceName, 'Guide.wav'); assert.equal(result.referenceMuted, true); assert.equal(result.referenceGain, '-3.5 dB'); assert.equal(result.referenceOffset, '25');
 	assert.equal(result.zoomEvents.length, 1); assert.ok(result.zoomEvents[0] < 1);
 	assert.deepEqual(result.overlayEvents, ['preview:1.5', 'change:true:0:1.5']); assert.equal(result.formantValue, '+1.5');
 	assert.deepEqual(result.manualBox, { hidden: false, left: '92px', width: '23px', pointerEvents: 'none' });
-	assert.deepEqual(result.panelEvents, ['open', 'export', 'overwrite', 'save', 'mode:1']); assert.equal(result.headerStatus, 'ready'); assert.equal(result.headerMode, true);
+	assert.deepEqual(result.panelEvents, ['open', 'export', 'overwrite', 'save', 'mode:1']); assert.equal(result.headerStatus, 'ready'); assert.equal(result.headerAudioText, '更換主音檔'); assert.equal(result.headerMode, true);
 	assert.deepEqual(result.aiEvents, ['strength:7', 'correct', 'discard', 'complete', 'cancel', 'settings']); assert.equal(result.aiStatus, 'ready'); assert.equal(result.aiBusy, 'true');
 	assert.deepEqual(result.optionEvents, ['key:c-major']); assert.equal(result.keyLabel, 'C 大調'); assert.equal(result.penEnabled, true);
 	assert.deepEqual(result.globalEvents, ['ramp:120', 'slope:80', 'reset:pitch', 'clear']); assert.equal(result.ramp, '120');

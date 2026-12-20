@@ -46,4 +46,11 @@ assert.equal(error.message, 'missing sample');
 retry.start(60, fail); await tick();
 stop = retry.start(62, fail); finishLoad(piano); await tick(); stop();
 assert.deepEqual(events.slice(6), [['on', 62], ['off', 62]]);
+
+// 校正後的琴鍵仍顯示相同 MIDI 音名，但取樣器收到對應新 A4 的小數 MIDI。
+const tuned = new NotePreview(() => context, async () => piano, () => {}, () => 442);
+stop = tuned.start(69, fail); await tick(); stop();
+const tunedMidi = 69 + 12 * Math.log2(442 / 440);
+assert.ok(Math.abs(events.at(-2)[1] - tunedMidi) < 1e-9);
+assert.ok(Math.abs(events.at(-1)[1] - tunedMidi) < 1e-9);
 console.log('PASS: shared preload, MIDI notes, release/retrigger, delayed load/resume cancellation, errors, retry and MIDI bounds');

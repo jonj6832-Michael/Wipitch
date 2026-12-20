@@ -14,6 +14,7 @@ export class NotePreview {
 		private createContext = () => new AudioContext({ latencyHint: 'interactive' }),
 		private loadInstrument = loadPiano,
 		private onLoading: (loading: boolean) => void = () => {},
+		private getReferenceA4Hz: () => number = () => 440,
 	) {}
 	/** 游標進入琴鍵時預載；失敗後下一次操作可重試。 */
 	async prepare(): Promise<PreviewInstrument> {
@@ -46,8 +47,9 @@ export class NotePreview {
 			// 在使用者按下琴鍵的事件內 resume，符合瀏覽器的音訊啟動要求。
 			void Promise.all([ctx.resume(), this.prepare()]).then(([, piano]) => {
 				if (cancelled) return;
-				piano.attack(midi);
-				release = () => piano.release(midi);
+				const tunedMidi = midi + 12 * Math.log2(this.getReferenceA4Hz() / 440);
+				piano.attack(tunedMidi);
+				release = () => piano.release(tunedMidi);
 			}).catch(error => { if (!cancelled) { stop(); onError(error); } });
 		} catch (error) { stop(); onError(error); }
 		return stop;

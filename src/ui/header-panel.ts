@@ -70,8 +70,12 @@ export class HeaderPanelView {
 		this.background.hidden = label === null;
 		this.backgroundText.textContent = label ?? '背景精算（等待中）';
 	}
-	setActions(state: { canOpenAudio: boolean; canOpenProject: boolean; canExport: boolean; canOverwrite?: boolean; canSave: boolean }) {
+	setActions(state: { canOpenAudio: boolean; audioLoaded?: boolean; canOpenProject: boolean; canExport: boolean; canOverwrite?: boolean; canSave: boolean }) {
 		this.openAudio.disabled = !state.canOpenAudio;
+		this.openAudio.textContent = state.audioLoaded ? '更換主音檔' : '開啟主音檔';
+		this.openAudio.title = state.audioLoaded
+			? '更換需要調音的音檔；參考音軌、拍點與和弦會保留'
+			: '開啟需要調音的主音檔';
 		this.file.disabled = !state.canOpenAudio;
 		this.project.disabled = !state.canOpenProject;
 		this.exportButton.disabled = !state.canExport;

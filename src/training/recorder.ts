@@ -1,6 +1,5 @@
 import { Curves, CURVE_HOP_SEC } from '../model/curves';
 import { encodeWav24 } from '../audio/wav';
-import { pitchDeviation } from '../model/pitch-deviation';
 import type { KeySignature } from '../model/keys';
 import type { Samples } from '../types';
 
@@ -16,8 +15,8 @@ export function pitchPoints(curves: Curves, midi: Float32Array, voiced: Uint8Arr
  }
  return points;
 }
-type Points = ReturnType<typeof pitchPoints>;
-export function compactImageLayout(before: Points, after: Points, start: number, end: number) {
+export type TrainingPitchPoints = ReturnType<typeof pitchPoints>;
+export function compactImageLayout(before: TrainingPitchPoints, after: TrainingPitchPoints, start: number, end: number) {
  const changed = after.filter((p, i) => p.midi !== null && before[i]?.midi !== null && Math.abs(p.offset - (before[i]?.offset ?? p.offset)) > 1e-6);
  const from = start;
  const to = end;
@@ -40,30 +39,9 @@ export function compactImageLayout(before: Points, after: Points, start: number,
   description: 'Full edit range with three-second context on both sides; gray before, colored after; axes in metadata',
  };
 }
-function picture(before: Points, after: Points, layout: ReturnType<typeof compactImageLayout>, key: KeySignature | null) {
- const { width, height, start, end, midiMin: lo, midiMax: hi, colors } = layout;
- const canvas = document.createElement('canvas'); canvas.width = width; canvas.height = height;
- const c = canvas.getContext('2d')!;
- c.fillStyle = '#13171e'; c.fillRect(0, 0, width, height);
- const x = (t: number) => 4 + (t - start) / (end - start) * (width - 8);
- const y = (m: number) => 4 + (hi - m) / (hi - lo) * (height - 8);
- for (const row of layout.rows) {
-  c.strokeStyle = '#303640'; c.lineWidth = 1;
-  c.beginPath(); c.moveTo(4, row.y); c.lineTo(width - 4, row.y); c.stroke();
- }
- for (const [points, original] of [[before, true], [after, false]] as const) {
-  c.lineWidth = original ? 2 : 1.5;
-  for (let i = 1; i < points.length; i++) {
-   const a = points[i - 1], b = points[i];
-   if (a.midi === null || b.midi === null || a.time < start || b.time > end) continue;
-   const direction = pitchDeviation(b.midi, key)?.direction ?? 'near';
-   c.strokeStyle = original ? colors.before : colors[direction];
-   c.beginPath(); c.moveTo(x(a.time), y(a.midi)); c.lineTo(x(b.time), y(b.midi)); c.stroke();
-  }
- }
- return canvas.toDataURL('image/png').split(',')[1];
-}
-export async function prepareTrainingPair(input: {
+export type TrainingImageLayout = ReturnType<typeof compactImageLayout>;
+
+export async function prepareTrainingPairData(input: {
  before: Curves; after: Curves; beforeAudio: Samples[]; afterAudio: Samples[];
  midi: Float32Array; voiced: Uint8Array; start: number; end: number; sampleRate: number;
  key: KeySignature | null; metadata: Record<string, unknown>;
@@ -72,20 +50,24 @@ export async function prepareTrainingPair(input: {
  const before = pitchPoints(input.before, input.midi, input.voiced, start, end);
  const after = pitchPoints(input.after, input.midi, input.voiced, start, end);
  const layout = compactImageLayout(before, after, start, end);
- const payload = {
+ return {
   metadata: { schemaVersion: 4, ...input.metadata, recordId: String(crypto.randomUUID()), createdAt: new Date().toISOString(), kind: 'manual-pitch', approval: 'unreviewed',
    clip: { start, end, duration: end - start }, sampleRate: input.sampleRate, key: key ?? null,
    image: layout,
    beforePoints: before, afterPoints: after },
-  overlayPng: picture(before, after, layout, key),
   beforeWav: await base64(encodeWav24(input.beforeAudio, input.sampleRate)),
   afterWav: await base64(encodeWav24(input.afterAudio, input.sampleRate)),
+  preview: { before, after, layout, key },
  };
- return payload;
 }
 
-export type TrainingPair = Awaited<ReturnType<typeof prepareTrainingPair>>;
-async function trainingRequest(action: 'stage' | 'store-rejected' | 'reset' | 'commit', payload: unknown) {
+export interface TrainingPair {
+ metadata: Awaited<ReturnType<typeof prepareTrainingPairData>>['metadata'];
+ overlayPng: string;
+ beforeWav: string;
+ afterWav: string;
+}
+async function trainingRequest(action: 'stage' | 'store-feedback' | 'store-rejected' | 'reset' | 'commit', payload: unknown) {
  const config = await fetch('/__training/config'); if (!config.ok) throw new Error('請使用本機啟動檔執行訓練記錄');
  const { token } = await config.json();
  const response = await fetch(`/__training/${action}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Training-Token': token }, body: JSON.stringify(payload) });
@@ -98,6 +80,10 @@ export async function stageTrainingPair(payload: TrainingPair): Promise<string> 
 /** 取消 AI 修正屬於明確負例，按下「完成工作」時直接保存至正式資料庫。 */
 export async function storeRejectedTrainingPair(payload: TrainingPair): Promise<string> {
  return (await trainingRequest('store-rejected', payload)).id;
+}
+/** 直接接受、取消修正與不需修改是已完成的明確回饋，立即存入正式資料庫。 */
+export async function storeTrainingFeedbackPair(payload: TrainingPair): Promise<string> {
+ return (await trainingRequest('store-feedback', payload)).id;
 }
 export async function resetTrainingStaging(assetId: string): Promise<void> {
  await trainingRequest('reset', { assetId });

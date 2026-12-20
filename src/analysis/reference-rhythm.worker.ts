@@ -11,6 +11,7 @@ export interface RhythmRequest {
 	onsetProminence: number;
 	confirmationThreshold: number;
 	instrumentProfile?: 'rhythm' | 'melody';
+	riseTimeMs?: number;
 }
 export interface RhythmResult {
 	bpm: number;

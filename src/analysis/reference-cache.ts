@@ -133,8 +133,32 @@ export function findOnset(cache: ReferenceCache, center: number, radius: number,
 /** 在非對稱時間窗內找起音；BPM 百分比窗換算成秒數後，前後邊界並不等距。 */
 export interface OnsetCandidate { timeSec: number; strength: number; score: number }
 
+/**
+ * 人工錨定以紅線位置為主：先排除不符合編輯邊界條件的區域，再由近到遠挑選。
+ * 起音分數只用來處理同一個 10ms 格上的等距候選，不能讓遠處的大振幅峰值插隊。
+ */
+export function selectNearestOnsetCandidate(candidates: readonly OnsetCandidate[], preferred: number,
+	isEligible: (candidate: OnsetCandidate) => boolean = () => true): OnsetCandidate | null {
+	return candidates.filter(isEligible).sort((a, b) => {
+		const distance = Math.abs(a.timeSec - preferred) - Math.abs(b.timeSec - preferred);
+		return Math.abs(distance) > 0.005 ? distance : b.score - a.score;
+	})[0] ?? null;
+}
+
 export const DEFAULT_ONSET_PROMINENCE_THRESHOLD = 0.65;
 export const DEFAULT_BEAT_CONFIRMATION_THRESHOLD = 0.58;
+
+/**
+ * 使用者已確認錨定點是正確拍點，因此以它的可信分數作為 100% 參考。
+ * confirmationSetting 表示後續拍點至少要達到校準拍多少比例；沒有校準時維持舊行為。
+ */
+export function calibratedBeatConfirmationThreshold(anchorScore: number | null | undefined,
+	confirmationSetting = DEFAULT_BEAT_CONFIRMATION_THRESHOLD): number {
+	const setting = Math.max(0.3, Math.min(0.9, Number.isFinite(confirmationSetting)
+		? confirmationSetting : DEFAULT_BEAT_CONFIRMATION_THRESHOLD));
+	if (!Number.isFinite(anchorScore)) return setting;
+	return Math.max(0.3, Math.min(0.9, (anchorScore as number) * setting));
+}
 
 function onsetEnvelopeThreshold(prominence: number): number {
 	// 起音包絡建立時已先扣除 0.5 個局部標準差；換回使用者看到的完整突出值。

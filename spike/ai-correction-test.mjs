@@ -34,6 +34,12 @@ for (let level = 1; level <= 10; level++) {
 	assert.deepEqual(curves.gainDb, base.gainDb); assert.deepEqual(curves.formant, base.formant);
 }
 assert.ok(base.pitch.every(x => x === 0));
+const nuanced = applyCorrection(base, notes, [{ id: notes[0].id, targetMidi: 60, strength: .5 }], key, 10, voiced,
+	'strength', 0, { residualCents: 10, edgeFadeMs: 60 });
+assert.ok(Math.abs(nuanced.curves.pitch[500] - (60 - notes[0].center + .1) * .5) < 1e-6,
+	'learned strength and residual cents should reduce over-correction');
+assert.equal(correctionNotes(base, midi, voiced, key, range, { triggerCents: 40 }).length, 0,
+	'higher trigger threshold should suppress marginal candidates');
 
 // 時間選段：同偏差短段可在高程度入選；不同偏差不改變時間資格。
 const ruleBase = new Curves(1000), ruleMidi = new Float32Array(1000).fill(60.2);
@@ -142,9 +148,12 @@ dialog.nodes.get('#ai-provider').value = 'openai';
 dialog.nodes.get('#ai-url').value = 'https://example.test/v1';
 dialog.nodes.get('#ai-model').value = 'test-model';
 dialog.nodes.get('#ai-api-key').value = 'do-not-persist';
+dialog.nodes.get('#audio-residual-cents').value = '8';
 dialog.nodes.get('form').events.submit({ preventDefault() {} });
 assert.equal(view.settings.apiKey, 'do-not-persist');
+assert.equal(view.settings.audio.residualCents, 8);
 assert.ok(!stored.includes('do-not-persist')); assert.ok(!stored.includes('apiKey'));
+assert.ok(stored.includes('residualCents'));
 assert.equal(new AISettingsView(fakeDialog(), () => {}).settings.apiKey, '');
 view.open(); assert.equal(dialog.nodes.get('#ai-api-key').value, 'do-not-persist');
 dialog.nodes.get('#ai-provider').value = 'ollama';

@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { datasetAssignment } from './training-dataset.mjs';
 
 const uuid = /^[a-f0-9-]{36}$/;
-const trainerVersion = 1;
+const trainerVersion = 3;
 const median = values => {
  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
  return sorted.length ? sorted[Math.floor(sorted.length / 2)] : NaN;
@@ -36,7 +37,9 @@ async function recordFiles(root, category, parts = []) {
 async function inventory(root) {
  return [
   ...await recordFiles(root, 'manual'),
+  ...await recordFiles(path.join(root, 'AI修正調整', '直接接受'), 'accepted', ['AI修正調整', '直接接受']),
   ...await recordFiles(path.join(root, 'AI修正調整', '取消修正'), 'rejected', ['AI修正調整', '取消修正']),
+  ...await recordFiles(path.join(root, 'AI修正調整', '不需修改'), 'not-needed', ['AI修正調整', '不需修改']),
   ...await recordFiles(path.join(root, 'AI修正調整', '人工調整'), 'adjusted', ['AI修正調整', '人工調整']),
  ];
 }
@@ -60,8 +63,8 @@ function trainingExample(record, category) {
 	let source = before, desiredValues = after;
  // AI 回饋的 before 是 AI 提案。取消時 after 是原曲線，因此以 after
  // 作為待判斷的原始中心；被取消的提案成為明確負例。
-	if (category === 'rejected') [source, desiredValues] = [after, before];
-	if (category === 'adjusted' && Array.isArray(record.originalPitch)) {
+	if (category === 'rejected' || category === 'not-needed') [source, desiredValues] = [after, before];
+	if ((category === 'adjusted' || category === 'accepted') && Array.isArray(record.originalPitch)) {
 	 const edited = pointsIn(record, 'afterPoints');
 	 const original = edited.map((point, index) => Number.isFinite(point.midi) && Number.isFinite(point.offset) && Number.isFinite(record.originalPitch[index])
 	  ? point.midi - point.offset + record.originalPitch[index] : NaN).filter(Number.isFinite);
@@ -76,13 +79,14 @@ function trainingExample(record, category) {
  if (Math.abs(targetDelta) > 1.5 || Math.abs(targetDelta) < .02) return null;
  const duration = record.editRange.end - record.editRange.start;
 	const spread = Math.max(0, percentile(source, .9) - percentile(source, .1));
-	const actualDelta = category === 'rejected' ? 0 : desired - center;
+	const negative=category === 'rejected' || category === 'not-needed';
+	const actualDelta = negative ? 0 : desired - center;
  const kind = ['onset', 'drift', 'center'].includes(record.correctionKind) ? record.correctionKind
   : duration <= .4 ? 'onset' : duration >= .8 && spread <= .55 ? 'drift' : 'center';
  return {
   duration: +duration.toFixed(4), spread: +spread.toFixed(4), targetDelta: +targetDelta.toFixed(4), kind,
-  accepted: category !== 'rejected', strength: category === 'rejected' ? 0 : +Math.min(1.25, Math.abs(actualDelta / targetDelta)).toFixed(4),
-  weight: category === 'manual' ? 1 : category === 'adjusted' ? 2 : 3,
+  accepted: !negative, strength: negative ? 0 : +Math.min(1.25, Math.abs(actualDelta / targetDelta)).toFixed(4),
+  weight: category === 'manual' ? 1 : category === 'adjusted' || category === 'accepted' ? 2 : 3,
  };
 }
 
@@ -94,10 +98,10 @@ export async function updateBuiltinAIModel(root) {
   const existing = JSON.parse(await readFile(modelFile, 'utf8'));
   if (existing.schemaVersion === 1 && existing.trainerVersion === trainerVersion && existing.sourceFingerprint === sourceFingerprint) return { updated: false, model: existing };
  } catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error; }
- const counts = { manual: 0, rejected: 0, adjusted: 0, excluded: 0, invalid: 0, used: 0 };
- const examples = [];
+ const counts = { manual: 0, accepted: 0, rejected: 0, notNeeded: 0, adjusted: 0, excluded: 0, invalid: 0, used: 0, training: 0, evaluation: 0 };
+ const examples = [], evaluationExamples=[];const evaluationGroups=new Set();
  for (const item of files) {
-  counts[item.category]++;
+  counts[item.category === 'not-needed' ? 'notNeeded' : item.category]++;
   try {
    let review = null;
    try { review = JSON.parse(await readFile(item.review, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -105,10 +109,15 @@ export async function updateBuiltinAIModel(root) {
    const record = JSON.parse(await readFile(item.file, 'utf8'));
    const example = trainingExample(record, item.category);
    if (!example) { counts.invalid++; continue; }
-   examples.push(example); counts.used++;
+   const assignment=datasetAssignment(record,review),tagged={...example,adjustmentReason:review?.adjustmentReason||undefined};
+   if(assignment.split==='evaluation'){evaluationExamples.push(tagged);evaluationGroups.add(assignment.songGroup);counts.evaluation++;}
+   else{examples.push(tagged);counts.training++;}
+   counts.used++;
   } catch { counts.invalid++; }
  }
- const model = { schemaVersion: 1, trainerVersion, sourceFingerprint, trainedAt: new Date().toISOString(), counts, examples };
+ const evaluation={groupCount:evaluationGroups.size,exampleCount:evaluationExamples.length,accepted:evaluationExamples.filter(example=>example.accepted).length,
+  rejected:evaluationExamples.filter(example=>!example.accepted).length,examples:evaluationExamples};
+ const model = { schemaVersion: 1, trainerVersion, sourceFingerprint, trainedAt: new Date().toISOString(), counts, examples, evaluation };
  await mkdir(modelDir, { recursive: true });
  const temp = path.join(modelDir, '.內建AI.tmp');
  await writeFile(temp, JSON.stringify(model, null, 2));

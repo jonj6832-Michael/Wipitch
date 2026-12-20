@@ -54,12 +54,20 @@ const buildTime = new Intl.DateTimeFormat('zh-TW', {
 	timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
 	hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
 }).format(new Date());
+const buildVersionParts = new Intl.DateTimeFormat('en-GB', {
+	timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
+	hour: '2-digit', minute: '2-digit', hour12: false,
+}).formatToParts(new Date()).reduce<Record<string, string>>((result, part) => {
+	if (part.type !== 'literal') result[part.type] = part.value;
+	return result;
+}, {});
+const buildVersion = `${buildVersionParts.year}${buildVersionParts.month}${buildVersionParts.day}${buildVersionParts.hour}${buildVersionParts.minute}`;
 const projectRoot = process.cwd();
 const librosaPython = findLibrosaPython(projectRoot);
 // 相對路徑：build 出來的 dist/ 放在網域根目錄或任何子目錄（例如 /wipitch/）都能用。
 export default {
 	base: './',
- define: { __BUILD_TIME__: JSON.stringify(buildTime) },
+	define: { __BUILD_TIME__: JSON.stringify(buildTime), __BUILD_VERSION__: JSON.stringify(buildVersion) },
 	// CPU 與 GPU 音高引擎使用不同入口，都必須在首次啟動 Worker 前完成最佳化。
 	// 這些套件只會在首次載入音檔時由 Worker 動態引入。若不預先最佳化，
 	// Vite 會在分析開始後才建立快取，並以「optimized dependencies changed」重載整頁。
@@ -68,7 +76,7 @@ export default {
  plugins: [{
 	name: 'wipitch-build-time',
 	transformIndexHtml(html: string) {
-		return html.replace('__WIPITCH_BUILD_TIME__', buildTime);
+		return html.replace('__WIPITCH_BUILD_TIME__', buildTime).replace('__WIPITCH_BUILD_VERSION__', buildVersion);
 	},
  }, trainingServer(), {
 	name: 'wipitch-librosa-chords',
@@ -107,7 +115,8 @@ export default {
 				['--sample-rate', String(sampleRate), '--anchor-sec', String(anchorSec),
 					'--bpm', String(bpm), '--meter', meter,'--bpm-tolerance',String(bpmTolerance),
 					'--onset-prominence',String(onsetProminence),'--confirmation-threshold',String(confirmationThreshold),
-					'--instrument-profile',instrumentProfile]);
+					'--instrument-profile',instrumentProfile,
+					'--rise-time-ms',url.searchParams.get('riseTimeMs') ?? (instrumentProfile === 'rhythm' ? '32' : '130')]);
 		});
 	},
  }],

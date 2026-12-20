@@ -1,6 +1,7 @@
 import { Curves } from './curves';
 import type { CorrectionNote } from './auto-pitch';
-export interface AIRegion { id:number; from:number; to:number; kind:string; enabled:boolean; edited:boolean; offset:number; formantOffset:number; original:Float32Array; ai:Float32Array; adjusted:Float32Array; originalFormant:Float32Array; aiFormant:Float32Array; adjustedFormant:Float32Array; recordId:string; feedbackType?:'rejected'|'adjusted'; feedbackKey?: { value:string; label:string; capturedAt:string } }
+export type AIFeedbackType = 'accepted'|'rejected'|'not-needed'|'adjusted';
+export interface AIRegion { id:number; from:number; to:number; kind:string; enabled:boolean; edited:boolean; offset:number; formantOffset:number; original:Float32Array; ai:Float32Array; adjusted:Float32Array; originalFormant:Float32Array; aiFormant:Float32Array; adjustedFormant:Float32Array; recordId:string; feedbackType?:AIFeedbackType; feedbackKey?: { value:string; label:string; capturedAt:string } }
 export interface RegionTimeRange { start:number; end:number }
 
 /** 回傳指定時間所在、且不與既有 AI 黃框重疊的可選取區間。黃框採 [start,end)。 */
@@ -61,5 +62,5 @@ export function syncAIRegion(region:AIRegion,curves:Curves) {
 
 /** 只有使用者在黃框上做過明確決策，才可成為 AI 回饋訓練資料。 */
 export function reviewedAIRegions(regions: readonly AIRegion[]): AIRegion[] {
- return regions.filter(region => region.feedbackType === 'rejected' || region.feedbackType === 'adjusted');
+ return regions.filter(region => ['accepted','rejected','not-needed','adjusted'].includes(region.feedbackType ?? ''));
 }

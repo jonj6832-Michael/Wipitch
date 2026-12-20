@@ -191,6 +191,8 @@ npm run build
 任何格式、長度或取樣率都可以。
 
 - 音量滑桿（雙擊回 0 dB）、靜音（`M`）、offset 微調（±10ms，正數 = 參考音軌晚開始）。
+- 若參考音軌不是 A4=440Hz，可直接在參考波形拖曳框選至少 250ms、音高穩定清楚的片段，再按「基準音高修正」。系統會顯示校正後的 A4 與 cents，並同步套用到鋼琴鍵試聽、音高刻度及後續 AI 修正；此數值會保存於檢測檔。
+- 參考軌紅線上的黃色斜率線會依「邊界過渡」時間窗量測前、後半窗的實際峰值，以左低右高的斜線顯示峰到峰上升速度。線尾會把「抓拍斜率」設定的最低峰值差除以目前邊界秒數，顯示這個位置達標所需的最低 dB/s，並列出實測值。旋律樂器預設最低增加 6dB、節奏樂器預設 12dB；實線為達標、半透明虛線為不足，未達標結果保留為虛擬拍點。
 - 參考音軌**不會跟著錨點伸縮**，也**不會被匯出**。
 - 存檔會記住它的檔名與設定（不含音訊）；讀檔後再載入同名檔，設定會自動套用。
 
@@ -246,6 +248,7 @@ npm run build
 - 變調與時間伸縮：[Rubber Band Library](https://breakfastquay.com/rubberband/) 3.3（WebAssembly）
 - 介面：TypeScript + Canvas，沒有使用前端框架
 - 琴鍵試聽：[Tone.js Sampler](https://tonejs.github.io/examples/sampler) 搭配 Salamander 鋼琴取樣，透過電腦喇叭播放。滑鼠進入琴鍵區或鍵盤聚焦時預載音色；按住發聲、放開後短暫衰減。音色約 2 MB，隨程式保存，不需連線到外部音色服務。
+- 獨立參考音軌分析：[拍點時間表模組](modules/reference_beat_timeline/README.md)與[和弦時間表模組](modules/reference_chord_timeline/README.md)，皆提供 Python API、CLI 與 JSON Schema。
 
 設計細節、實測數據與開發說明見 [`docs/DESIGN.md`](docs/DESIGN.md) 與 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)。
 

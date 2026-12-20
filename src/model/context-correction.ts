@@ -2,14 +2,17 @@ import { CURVE_HOP_SEC, CURVE_SUB } from './curves';
 import type { TimeMap } from './timemap';
 import { correctionNotes, type CorrectionNote } from './auto-pitch';
 import { isInKey, type KeySignature } from './keys';
+import { normalizeAudioDetectionSettings, type AudioDetectionSettings } from './audio-detection-settings';
 const median = (a: number[]) => [...a].sort((x,y) => x-y)[Math.floor(a.length/2)];
 /** Conservative context rules, not a trained predictor. All edits stay inside range. */
 type CorrectionCurveView = { length: number; pitch: Float32Array; timeMap: TimeMap };
-export function contextCorrectionNotes(curves: CorrectionCurveView, midi: Float32Array, voiced: Uint8Array, key: KeySignature, range: { start:number; end:number }): CorrectionNote[] {
+export function contextCorrectionNotes(curves: CorrectionCurveView, midi: Float32Array, voiced: Uint8Array, key: KeySignature, range: { start:number; end:number }, options?: Partial<AudioDetectionSettings>): CorrectionNote[] {
+ const settings=normalizeAudioDetectionSettings(options);
  const first = Math.max(0, Math.ceil(curves.timeMap.outToSrc(range.start)/CURVE_HOP_SEC));
  const last = Math.min(curves.length, midi.length, voiced.length, Math.ceil(curves.timeMap.outToSrc(range.end)/CURVE_HOP_SEC));
  const pts: { frame:number; value:number; smooth:number; target:number|null }[] = [];
- const contextFirst = Math.max(0, first - 1500), contextLast = Math.min(curves.length, midi.length, voiced.length, last + 1500);
+ const contextFrames=Math.round(settings.contextMs/1000/CURVE_HOP_SEC);
+ const contextFirst = Math.max(0, first - contextFrames), contextLast = Math.min(curves.length, midi.length, voiced.length, last + contextFrames);
  for (let frame=contextFirst; frame<contextLast; frame+=CURVE_SUB) {
   const value = voiced[frame] ? midi[frame]+curves.pitch[frame] : NaN;
   pts.push({frame,value,smooth:value,target:null});
@@ -20,7 +23,7 @@ export function contextCorrectionNotes(curves: CorrectionCurveView, midi: Float3
   const values=pts.slice(i,i+10).map(p=>p.value);
   if(values.length===10 && values.every(Number.isFinite)) {
    const center=median(values), target=Math.round(center);
-   if(isInKey(target,key)&&Math.abs(center-target)<=.2&&Math.max(...values)-Math.min(...values)<=.3) pts[i].target=target;
+   if(isInKey(target,key)&&Math.abs(center-target)<=settings.releaseCents/100+.08&&Math.max(...values)-Math.min(...values)<=Math.min(.3,settings.maximumSpreadCents/100)) pts[i].target=target;
   }
  }
  const result: CorrectionNote[]=[];
@@ -32,7 +35,7 @@ export function contextCorrectionNotes(curves: CorrectionCurveView, midi: Float3
   const initialValues=pts.slice(a,b).map(p=>p.smooth).filter(Number.isFinite);
   const initialCenter=initialValues.length?median(initialValues):NaN;
   const initialSpread=initialValues.length?Math.max(...initialValues)-Math.min(...initialValues):0;
-  const tolerance=Math.max(.45,Math.min(.8,initialSpread+.18));
+  const tolerance=Math.max(.45,Math.min(settings.maximumTargetDistanceCents/100,initialSpread+.18));
   let expandedA=a,expandedB=b;
   const correctionSign=Math.sign(initialCenter-target);
   const samePitch=(point:{frame:number;smooth:number})=>Number.isFinite(point.smooth)
@@ -43,13 +46,17 @@ export function contextCorrectionNotes(curves: CorrectionCurveView, midi: Float3
     &&Math.sign(point.smooth-target)===correctionSign));
   while(expandedA>0&&pts[expandedA-1].frame>=first&&samePitch(pts[expandedA-1]))expandedA--;
   while(expandedB<pts.length&&pts[expandedB].frame<last&&samePitch(pts[expandedB]))expandedB++;
-  const from=Math.max(first,pts[expandedA].frame),to=Math.min(last,pts[expandedB-1].frame+CURVE_SUB);
-  if(to<=from || (to-from)*CURVE_HOP_SEC<.024)return;
+  const padding=Math.round(settings.boundaryPaddingMs/1000/CURVE_HOP_SEC);
+  const from=Math.max(first,pts[expandedA].frame-padding),to=Math.min(last,pts[expandedB-1].frame+CURVE_SUB+padding);
+  // 起音本來就是短暫過渡，保留既有 24ms 下限；其餘候選由「最短修正音符」控制。
+  const minimumDurationMs=kind==='onset'?Math.min(24,settings.minimumNoteMs):settings.minimumNoteMs;
+  if(to<=from || (to-from)*CURVE_HOP_SEC*1000<minimumDurationMs)return;
   if(result.some(n=>n.from<to&&n.to>from))return;
   const values=pts.slice(expandedA,expandedB).filter(p=>p.frame>=from&&p.frame<to).map(p=>p.smooth);
   const center=median(values);
-  if(!Number.isFinite(center)||Math.abs(center-target)<.08||Math.abs(center-target)>1.2)return;
-  result.push({id:0,from,to,center,spread:Math.max(...values)-Math.min(...values),targets:[target],defaultTarget:target,kind});
+  const voicedRatio=values.filter(Number.isFinite).length/Math.max(1,expandedB-expandedA);
+  if(voicedRatio*100<settings.minimumVoicedRatio||!Number.isFinite(center)||Math.abs(center-target)<settings.releaseCents/100||Math.abs(center-target)>settings.maximumTargetDistanceCents/100)return;
+  result.push({id:0,from,to,center,spread:Math.max(...values)-Math.min(...values),targets:[target],defaultTarget:target,kind,voicedRatio});
  }
  // An onset must begin at a voiced boundary and converge toward a following stable target.
  for(let a=0;a<pts.length;a++) {
@@ -59,7 +66,7 @@ export function contextCorrectionNotes(curves: CorrectionCurveView, midi: Float3
    const segment=pts.slice(a,b);
    if(!segment.every(p=>Number.isFinite(p.value)))break;
    const distances=segment.map(p=>p.smooth-target);
-   if(Math.abs(distances[0])<.18||Math.abs(distances.at(-1)!)>Math.abs(distances[0])+.05)break;
+   if(Math.abs(distances[0])<settings.triggerCents/100||Math.abs(distances.at(-1)!)>Math.abs(distances[0])+.05)break;
    if(distances.some(v=>v*distances[0]<-.02))break;
    emit(a,b,target,'onset');break;
   }
@@ -67,14 +74,14 @@ export function contextCorrectionNotes(curves: CorrectionCurveView, midi: Float3
  // Sustained drift needs the same stable note on both sides; repeated alternating excursions are vibrato.
  for(let a=1;a<pts.length-10;a++) {
   const target=pts[a-10]?.target ?? null;
-  if(target===null||!Number.isFinite(pts[a].smooth)||Math.abs(pts[a].smooth-target)<.18||Math.abs(pts[a-1].smooth-target)>=.18)continue;
+  if(target===null||!Number.isFinite(pts[a].smooth)||Math.abs(pts[a].smooth-target)<settings.triggerCents/100||Math.abs(pts[a-1].smooth-target)>=settings.triggerCents/100)continue;
   let b=a;
   while(b<pts.length && b-a<32 && Number.isFinite(pts[b].smooth)&&Math.abs(pts[b].smooth-target)>.1)b++;
   if(b-a<3||b>=pts.length||pts[b].target!==target)continue;
   const surrounding=pts.slice(Math.max(0,a-30),Math.min(pts.length,b+30));
   let crossings=0,sign=0;
   for(const p of surrounding) { const v=p.smooth-target;if(!Number.isFinite(v)||Math.abs(v)<.08)continue;const next=Math.sign(v);if(sign&&next!==sign)crossings++;sign=next; }
-  if(crossings>2)continue;
+  if(crossings>settings.maximumVibratoCrossings)continue;
   emit(a,b,target,'drift');a=b;
  }
  // 檢測範圍尾端可能沒有下一個穩定音；單方向一路漂到範圍結束時仍要保留。
@@ -96,6 +103,11 @@ export function contextCorrectionNotes(curves: CorrectionCurveView, midi: Float3
   }
  }
  // Retain steady, uniformly off-center note correction; context candidates take precedence.
- const fallback=correctionNotes(curves,midi,voiced,key,range).filter(n=>!result.some(r=>r.from<n.to&&r.to>n.from));
- return [...result,...fallback.map(n=>({...n,kind:'center' as const}))].sort((a,b)=>a.from-b.from).map((n,id)=>({...n,id}));
+ const fallback=correctionNotes(curves,midi,voiced,key,range,settings).filter(n=>!result.some(r=>r.from<n.to&&r.to>n.from));
+ const ordered=[...result,...fallback.map(n=>({...n,kind:'center' as const}))].sort((a,b)=>a.from-b.from);
+ return ordered.map((n,id)=>{
+  const previous=ordered[id-1]?.defaultTarget??undefined,next=ordered[id+1]?.defaultTarget??undefined;
+  const melodyDirection=previous===undefined||next===undefined?'unknown' as const:next>previous?'up' as const:next<previous?'down' as const:'flat' as const;
+  return {...n,id,previousMidi:previous,nextMidi:next,melodyDirection};
+ });
 }

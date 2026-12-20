@@ -19,7 +19,7 @@
 				<option value="guide">引導模式</option>
 			</select>
 		</label>
-		<button id="open-audio" type="button">開啟音檔</button>
+		<button id="open-audio" type="button" title="開啟需要調音的主音檔">開啟主音檔</button>
 		<input type="file" id="file" accept="audio/*" hidden aria-hidden="true">
 		<div class="transport">
 			<button id="play" class="icon" title="播放（空白鍵）" disabled>▶</button>
@@ -46,7 +46,8 @@
 		<a id="help-link" href="./help.html" title="WiPitch 使用說明" aria-label="開啟 WiPitch 使用說明">?</a>
 	</header>
 	<div id="ai-toolbar" aria-label="AI 音高修正">
-		<button id="ai-settings-open" type="button">AI 設定</button>
+		<button id="ai-settings-open" type="button">設定</button>
+		<strong id="ai-agent-label">AI Agent</strong><span id="ai-agent-version" title="本次編譯版本">__WIPITCH_BUILD_VERSION__</span>
 			<span id="ai-service">傳統內建模式（固定規則）</span>
 		<label for="ai-strength">修正程度</label>
 			<input id="ai-strength" type="range" min="1" max="10" step="1" value="5" title="傳統模式：等級越高，越小的走音也會被選中；入選後完整修正音高中心。">
@@ -59,14 +60,50 @@
 	</div>
 	<dialog id="ai-settings-dialog" aria-labelledby="ai-settings-title">
 		<form>
-			<h2 id="ai-settings-title">AI 修正設定</h2>
+			<h2 id="ai-settings-title">設定</h2>
+			<fieldset>
+				<legend>1. AI 檢測設定</legend>
+				<div class="settings-grid">
 			<label for="ai-provider">修正服務</label>
 				<select id="ai-provider"><option value="rules">傳統內建模式（固定規則）</option><option value="builtin-ai" disabled>內建 AI 模式（正在檢查資料）</option><option value="ollama">外部 AI：本機 Ollama</option><option value="openai">外部 AI：OpenAI 相容 API</option></select>
 			<label for="ai-url">API 基底網址</label><input id="ai-url" type="url" placeholder="http://localhost:11434" autocomplete="off">
 			<label for="ai-model">模型名稱</label><input id="ai-model" list="ai-models" placeholder="填入已安裝或服務提供的模型名稱" autocomplete="off"><datalist id="ai-models"></datalist>
 			<label for="ai-api-key">API Key（本機 Ollama 通常不需要）</label><input id="ai-api-key" type="password" autocomplete="off" spellcheck="false">
+				</div>
 			<p>API Key 僅保留在目前分頁，重新整理後需再輸入。外部服務僅接收檢測範圍內的音符摘要，不傳送原始音檔；使用遠端或雲端模型時，摘要會交給該服務處理。</p>
 			<p>Ollama 填根網址；OpenAI 相容 API 填含 /v1 的基底網址（依服務設定）。服務須允許目前網站跨來源連線。</p>
+			</fieldset>
+			<fieldset>
+				<legend>2. 音頻檢測設定</legend>
+				<div class="settings-grid audio-settings-grid">
+					<label for="audio-minimum-note-ms">最短修正音符（ms）</label><input id="audio-minimum-note-ms" type="number" min="24" max="500" step="1">
+					<label for="audio-trigger-cents">開始判定偏差（cents）</label><input id="audio-trigger-cents" type="number" min="5" max="100" step="1">
+					<label for="audio-release-cents">結束判定偏差（cents）</label><input id="audio-release-cents" type="number" min="2" max="80" step="1">
+					<label for="audio-maximum-spread-cents">音高最大波動（cents）</label><input id="audio-maximum-spread-cents" type="number" min="10" max="300" step="1">
+					<label for="audio-target-ambiguity-cents">目標音模糊容許（cents）</label><input id="audio-target-ambiguity-cents" type="number" min="0" max="100" step="1">
+					<label for="audio-maximum-target-distance-cents">目標音最大距離（cents）</label><input id="audio-maximum-target-distance-cents" type="number" min="50" max="300" step="1">
+					<label for="audio-context-ms">前後文分析長度（ms）</label><input id="audio-context-ms" type="number" min="100" max="5000" step="50">
+					<label for="audio-minimum-voiced-ratio">最低有效人聲比例（%）</label><input id="audio-minimum-voiced-ratio" type="number" min="0" max="100" step="1">
+					<label for="audio-maximum-vibrato-crossings">顫音最多交越次數</label><input id="audio-maximum-vibrato-crossings" type="number" min="0" max="12" step="1">
+					<label for="audio-boundary-padding-ms">選區邊界增減（ms）</label><input id="audio-boundary-padding-ms" type="number" min="-100" max="200" step="1">
+					<label for="audio-edge-fade-ms">修正邊界淡化（ms）</label><input id="audio-edge-fade-ms" type="number" min="0" max="200" step="1">
+					<label for="audio-residual-cents">保留自然偏差（cents）</label><input id="audio-residual-cents" type="number" min="0" max="50" step="1">
+					<label for="audio-builtin-confidence-percent">內建 AI 最低信心（%）</label><input id="audio-builtin-confidence-percent" type="number" min="50" max="95" step="1">
+				</div>
+				<p>這些參數會直接影響修正候選、選區長度、顫音保留與實際修正量；預設值延續目前行為。</p>
+			</fieldset>
+			<fieldset>
+				<legend>3. 參考音軌進階設定</legend>
+				<div class="settings-grid">
+					<label for="reference-instrument-profile">樂器特性</label><select id="reference-instrument-profile"><option value="melody">旋律樂器</option><option value="rhythm">節奏樂器</option></select>
+					<label for="melody-rise-ms">旋律樂器觸發時間 ms</label><input id="melody-rise-ms" type="number" min="32" max="500" step="1" value="130" title="旋律樂器的觸發時間；修改後重新分析生效">
+					<label for="rhythm-rise-ms">打擊樂器觸發時間 ms</label><input id="rhythm-rise-ms" type="number" min="32" max="500" step="1" value="32" title="打擊樂器的觸發時間；修改後重新分析生效">
+					<label for="tempo-tolerance">BPM 容許（±%）</label><input id="tempo-tolerance" type="number" min="1" max="10" step="1" value="5">
+					<label for="onset-prominence">起音突出門檻</label><input id="onset-prominence" type="number" min="0.50" max="3.00" step="0.05" value="0.65">
+					<label for="beat-confirmation" title="後續拍點至少要達到人工錨定點可信分數的多少比例；沒有校準資料時作為固定門檻">拍點確認門檻</label><input id="beat-confirmation" type="number" min="0.30" max="0.90" step="0.01" value="0.58" title="以錨定點可信分數為基準；預設要求後續拍點達到校準拍的 58%">
+					<label for="reference-harmony-enabled">依參考和弦調整目標音</label><input id="reference-harmony-enabled" type="checkbox" checked>
+				</div>
+			</fieldset>
 			<div id="ai-settings-status" role="status"></div>
 			<div class="ai-dialog-actions"><button id="ai-test" type="button">讀取模型／測試連線</button><button id="ai-close" type="button">取消</button><button id="ai-save" type="submit">套用設定</button></div>
 		</form>
@@ -84,6 +121,7 @@
 			<p id="guide-description" class="guide-description"></p>
 			<div class="guide-tip">引導模式只控制流程，不會限制你直接操作編輯器；關閉後可隨時從「引導模式」重新開始。</div>
 			<div class="guide-actions">
+				<button id="guide-back" type="button" class="guide-secondary" title="回到上一步（Alt＋←）" aria-keyshortcuts="Alt+ArrowLeft">← 上一步</button>
 				<button id="guide-skip" type="button" class="guide-secondary" hidden>略過參考音軌</button>
 				<button id="guide-finish" type="button" class="guide-secondary" hidden>完成引導</button>
 				<span class="spacer"></span>
@@ -104,6 +142,11 @@
 						<button id="tool-select" class="tool on" title="選取工具（S）">▭ 選取</button>
 						<button id="tool-pen" class="tool" title="畫筆／標記工具（B）：在曲線區畫線，在波形區點擊加錨點">✎ 畫筆╱標記</button>
 					</div>
+				</div>
+				<div class="main-pitch-slope-control" title="主音軌相對原聲的音高偏移，每秒最多變化幾個半音；0 = 不限制">
+					<label for="slope">主音軌音高變化上限</label>
+					<input type="number" id="slope" min="0" max="1000" step="10" value="60">
+					<span class="unit">半音/秒</span>
 				</div>
 				<!-- 第二列：選取工具且有選取 → 參數面板；畫筆工具 → 畫筆選項；其他 → 隱藏 -->
 				<div class="pen-opts" id="pen-opts" hidden>
@@ -181,21 +224,20 @@
 			<input type="range" id="ref-amp-zoom" min="0" max="1" step="0.001" value="0.2314"
 				title="參考音軌波形放大（只影響顯示）。雙擊還原（Alt+滾輪）">
 			<div id="bg-bar">
+				<strong class="reference-tempo-title">參考節拍</strong>
+				<label class="tempo-field" for="tempo-meter">拍號 <select id="tempo-meter"><option value="4/4">4/4</option><option value="3/4">3/4</option><option value="2/2">2/2</option></select></label>
+				<label class="tempo-field" for="tempo-bpm">BPM <input id="tempo-bpm" type="number" min="30" max="300" step="1" value="120"></label>
 				<button id="sync-reference" type="button" disabled title="分析目前檢測範圍的參考音軌節拍與和弦">分析節拍與和弦</button>
 				<button id="ref-anchor-set" type="button" title="可在不同檢測範圍建立多個錨點；已有拍點的範圍會先清除再重新錨定">⚓ 錨定</button>
 				<button id="ref-beat-clear" type="button" title="清除目前檢測範圍內所有節拍標記與錨點">清除</button>
-				<label class="tempo-field" title="節奏樂器重視快速突波；旋律樂器也評估較慢的音量上升">樂器特性 <select id="reference-instrument-profile" aria-label="參考音軌樂器特性"><option value="melody">旋律樂器</option><option value="rhythm">節奏樂器</option></select></label>
-				<label class="tempo-field">拍號 <select id="tempo-meter" aria-label="預設拍號"><option value="4/4">4/4</option><option value="3/4">3/4</option><option value="2/2">2/2</option></select></label>
-				<label class="tempo-field">BPM <input id="tempo-bpm" type="number" min="30" max="300" step="1" value="120" aria-label="預設 BPM"></label>
-				<label class="tempo-field" title="每一小節相對前一小節 BPM 的搜尋範圍，上限 10%">容許 ±<input id="tempo-tolerance" type="number" min="1" max="10" step="1" value="5" aria-label="拍點 BPM 容許百分比">%</label>
-				<label class="tempo-field" title="候選起音相對附近背景至少要突出多少個標準差；越高越嚴格">起音突出 <input id="onset-prominence" type="number" min="0.50" max="3.00" step="0.05" value="0.65" aria-label="起音突出門檻"></label>
-				<label class="tempo-field" title="候選拍點的綜合分數；越高越容易保留綠色 X">拍點確認 <input id="beat-confirmation" type="number" min="0.30" max="0.90" step="0.01" value="0.58" aria-label="拍點確認門檻"></label>
 				<span id="ref-beat-status" role="status">尚未錨定</span>
-				<label class="file" title="載入一個一起播放的參考音檔（伴奏、導唱），只用來監聽，不會匯出">
+				<label class="file" title="載入或更換一起播放的參考音檔；更換時保留既有拍點與和弦，不會匯出參考音軌">
 					<span id="bg-file-text">載入參考音軌</span><input type="file" id="bg-file" accept="audio/*">
 				</label>
 				<span id="bg-name" hidden>無</span>
 				<span id="bg-controls" hidden>
+					<button id="reference-pitch-calibrate" type="button" title="先在參考音軌拖曳框選音高清楚的範圍，再取得整體基準音高偏移">基準音高修正</button>
+					<output id="reference-pitch-calibration" aria-live="polite">A4 440.0 Hz</output>
 					<button id="bg-mute" title="參考音軌靜音（M）">靜音</button>
 					<input type="range" id="bg-vol" min="-40" max="6" step="0.5" value="0" title="參考音軌音量（dB），雙擊回 0">
 					<output id="bg-vol-out">0 dB</output>
@@ -218,9 +260,10 @@
 			<span class="explain" title="選取範圍調整時，兩端用多長的時間漸變過去；太短聽起來會「跳」一下。畫筆固定 20ms，不受影響">選取範圍兩端的漸變時間</span>
 		</div>
 		<div class="group">
-			<label title="相對原唱的音高偏移，每秒最多變化幾個半音。原唱本身有很陡的音高變化、你卻把它修平時，偏移量會變成一個陡的階梯，聽起來像抽一下；這個上限會把階梯拉緩。0 = 不限制">音高變化上限</label>
-			<input type="number" class="ramp" id="slope" min="0" max="1000" step="10" value="60">
-			<span class="unit">半音/秒</span>
+			<label for="reference-grab-rise-db" title="參考拍點在邊界過渡時間內至少要增加多少 dB；黃色線會換算成該毫秒範圍所需的最低 dB/s">抓拍斜率</label>
+			<input type="number" class="ramp" id="reference-grab-rise-db" min="0" max="80" step="1" value="6">
+			<span class="unit">dB峰值差</span>
+			<span class="explain" title="旋律樂器預設 6dB；節奏樂器預設 12dB。最低 dB/s 會隨邊界過渡毫秒自動換算">參考拍點最低峰值上升量</span>
 		</div>
 		<div class="spacer"></div>
 		<div class="group">

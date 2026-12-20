@@ -40,7 +40,7 @@
 
 - 程式支援 Windows／Mac 開發與手機瀏覽器使用，但本次交接的驗收對象是 MacBook。iOS／Android 真機相容與音質仍需另行驗證。
 - 目前傳統規則的修正程度使用連續偏離時間門檻，1～10 級分別為 480～48 ms；相關邏輯在 `src/model/rule-selection.ts`。實際人聲聆聽尚需驗收。
-- 畫面每幀更新協調位於 `src/application/display-coordinator.ts`；曲線、黃框與節拍標記由對應 View 繪製。
+- 畫面每幀更新協調位於 `src/ui/display-coordinator.ts`；曲線、黃框與節拍標記由對應 View 繪製。
 - Mac 的 `npm ci` 需要網路下載未封裝在 `vendor/` 的套件。若離線，先準備 npm 快取或可用的安裝來源。
 
 交接完成標準：Mac 上檔案與訓練庫數量核對一致，Git 狀態確認，Node 22 依賴重建與三項指令通過，再以音檔完成基本操作驗收。保留 Windows 原目錄至此為止。

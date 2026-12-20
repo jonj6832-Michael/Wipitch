@@ -1,11 +1,11 @@
 import { NotePreview } from '../audio/note-preview';
 
-export function bindPianoAudition(root: HTMLElement, showPressed: (midi: number | null) => void, onError: (error: unknown) => void, onLoading: (loading: boolean) => void = () => {}) {
+export function bindPianoAudition(root: HTMLElement, showPressed: (midi: number | null) => void, onError: (error: unknown) => void, onLoading: (loading: boolean) => void = () => {}, getReferenceA4Hz: () => number = () => 440) {
 	const synth = new NotePreview(undefined, undefined, loading => {
 		root.setAttribute('aria-busy', String(loading));
 		root.title = loading ? '鋼琴音色載入中…' : 'Tone.js · Salamander 鋼琴';
 		onLoading(loading);
-	});
+	}, getReferenceA4Hz);
 	const prepare = () => { void synth.prepare().catch(onError); };
 	root.addEventListener('pointerenter', prepare);
 	root.addEventListener('focusin', prepare);

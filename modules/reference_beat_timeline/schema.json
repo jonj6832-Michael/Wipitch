@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Reference Beat Timeline",
+  "type": "object",
+  "required": ["schemaVersion", "kind", "timeUnit", "rows", "summary"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "kind": { "const": "beatTimeline" },
+    "timeUnit": { "const": "seconds" },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["timeSec", "barIndex", "beatInBar", "downbeat", "confirmed", "source"],
+        "properties": {
+          "timeSec": { "type": "number", "minimum": 0 },
+          "barIndex": { "type": "integer", "minimum": 0 },
+          "beatInBar": { "type": "integer", "minimum": 1 },
+          "downbeat": { "type": "boolean" },
+          "confirmed": { "type": "boolean" },
+          "source": { "enum": ["librosa", "predicted"] }
+        },
+        "additionalProperties": false
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["bpm", "meter", "anchorSec", "barStartsSec", "virtualBarStartsSec", "beatTimesSec", "virtualBeatTimesSec"],
+      "properties": {
+        "bpm": { "type": "number", "exclusiveMinimum": 0 },
+        "meter": { "type": "string" },
+        "anchorSec": { "type": "number", "minimum": 0 },
+        "barStartsSec": { "type": "array", "items": { "type": "number", "minimum": 0 } },
+        "virtualBarStartsSec": { "type": "array", "items": { "type": "number", "minimum": 0 } },
+        "beatTimesSec": { "type": "array", "items": { "type": "number", "minimum": 0 } },
+        "virtualBeatTimesSec": { "type": "array", "items": { "type": "number", "minimum": 0 } }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

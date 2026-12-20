@@ -32,7 +32,7 @@ export async function collectCorrectionNotesParallel(input: CorrectionInput, ran
 				if (signal.aborted) { reject(new Error('AI 修正已取消，未套用變更')); return; }
 				current = next++;
 				if (current >= ranges.length) { resolve(); return; }
-				worker.postMessage({ type: 'analyse', id: current, range: ranges[current] });
+				worker.postMessage({ type: 'analyse', id: current, range: ranges[current], audio: input.settings.audio });
 			};
 			const pitch = input.curves.pitch.slice(), midi = input.midi.slice(), voiced = input.voiced.slice();
 			worker.postMessage({ type: 'init', pitch, midi, voiced, key: input.key,

@@ -27,6 +27,7 @@ r.feedbackType='rejected';syncAIRegion(r,after);assert.equal(r.enabled,true);ass
 const inferred={...r,feedbackType:undefined,enabled:false,edited:true};
 assert.deepEqual(reviewedAIRegions([inferred]),[],'curve state alone must not create AI feedback');
 assert.deepEqual(reviewedAIRegions([{...inferred,feedbackType:'rejected'},{...inferred,feedbackType:'adjusted'}]).map(x=>x.feedbackType),['rejected','adjusted']);
+assert.deepEqual(reviewedAIRegions([{...inferred,feedbackType:'accepted'},{...inferred,feedbackType:'not-needed'}]).map(x=>x.feedbackType),['accepted','not-needed']);
 const blocked=[{start:2,end:3},{start:5,end:7}];
 assert.deepEqual(manualSelectionBoundsAt(4,blocked,10),{start:3,end:5},'manual selection is confined between AI boxes');
 assert.deepEqual(manualSelectionBoundsAt(8,blocked,10),{start:7,end:10});

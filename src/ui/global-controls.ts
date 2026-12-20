@@ -13,9 +13,9 @@ export class GlobalControlsView {
 	private slope: HTMLInputElement;
 	private clear: HTMLButtonElement;
 
-	constructor(private root: HTMLElement, events: GlobalControlsEvents) {
+	constructor(private root: HTMLElement, events: GlobalControlsEvents, slopeInput?: HTMLInputElement) {
 		this.ramp = root.querySelector<HTMLInputElement>('#ramp')!;
-		this.slope = root.querySelector<HTMLInputElement>('#slope')!;
+		this.slope = slopeInput ?? root.querySelector<HTMLInputElement>('#slope')!;
 		this.clear = root.querySelector<HTMLButtonElement>('#clear-sel')!;
 		this.slope.addEventListener('change', () => events.changeSlope(Number.parseFloat(this.slope.value)));
 		this.ramp.addEventListener('change', () => events.changeRamp(Number.parseFloat(this.ramp.value)));
@@ -29,5 +29,5 @@ export class GlobalControlsView {
 		this.root.querySelectorAll<HTMLButtonElement>('[data-reset]').forEach(button => { button.disabled = !active; });
 		this.clear.disabled = !active;
 	}
-	setInert(inert: boolean) { this.root.inert = inert; }
+	setInert(inert: boolean) { this.root.inert = inert; this.slope.inert = inert; }
 }

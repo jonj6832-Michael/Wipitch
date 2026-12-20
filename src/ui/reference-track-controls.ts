@@ -52,7 +52,10 @@ export class ReferenceTrackControlsView {
 	render(state: Readonly<ReferenceTrackState>) {
 		this.name.textContent = state.name ?? '無';
 		this.controls.hidden = !state.name; this.name.hidden = !state.name;
-		this.fileText.textContent = state.name ? '更換' : '載入參考音軌';
+		this.fileText.textContent = state.name ? '更換參考音軌' : '載入參考音軌';
+		this.file.title = state.name
+			? '更換參考音檔；既有錨點、拍點、和弦與分析參數會保留'
+			: '載入參考音軌';
 		this.mute.classList.toggle('on', state.muted);
 		this.volume.value = String(state.gainDb);
 		this.volumeOutput.textContent = `${state.gainDb > 0 ? '+' : ''}${state.gainDb.toFixed(1)} dB`;

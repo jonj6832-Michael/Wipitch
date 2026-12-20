@@ -1,5 +1,6 @@
 import type { CorrectionDecision, CorrectionNote } from '../model/auto-pitch';
 import { CURVE_HOP_SEC } from '../model/curves';
+import { normalizeAudioDetectionSettings, type AudioDetectionSettings } from '../model/audio-detection-settings';
 
 export interface BuiltinAIExample {
 	duration: number;
@@ -9,14 +10,16 @@ export interface BuiltinAIExample {
 	accepted: boolean;
 	strength: number;
 	weight: number;
+	adjustmentReason?: string;
 }
 export interface BuiltinAIModel {
 	schemaVersion: 1;
 	trainerVersion: number;
 	sourceFingerprint: string;
 	trainedAt: string;
-	counts: { manual: number; rejected: number; adjusted: number; excluded: number; invalid: number; used: number };
+	counts: { manual: number; accepted: number; rejected: number; notNeeded: number; adjusted: number; excluded: number; invalid: number; used: number; training: number; evaluation: number };
 	examples: BuiltinAIExample[];
+	evaluation: { groupCount:number; exampleCount:number; accepted:number; rejected:number; examples:BuiltinAIExample[] };
 }
 export interface BuiltinAIUpdate { updated: boolean; model: BuiltinAIModel }
 
@@ -33,7 +36,7 @@ export async function updateBuiltinAIModel(fetcher: typeof fetch = fetch): Promi
 	const result = await response.json();
 	if (!response.ok) throw new Error(result.error || '內建 AI 模型更新失敗');
 	if (result.model?.schemaVersion !== 1 || !Array.isArray(result.model.examples)) throw new Error('內建 AI 模型格式不正確');
-	if (result.model.examples.length < 10) throw new Error(`可用訓練資料只有 ${result.model.examples.length} 筆，至少需要 10 筆`);
+	if (result.model.examples.length < 10) throw new Error(`歌曲隔離後的訓練資料只有 ${result.model.examples.length} 筆，至少需要 10 筆`);
 	activeModel = result.model;
 	return result;
 }
@@ -50,24 +53,27 @@ function distance(note: CorrectionNote, target: number, example: BuiltinAIExampl
 }
 
 /** 小型近鄰模型只選擇已允許的調內目標或不修正，不能改寫範圍與曲線。 */
-export function builtinAIDecisions(notes: CorrectionNote[]): CorrectionDecision[] {
+export function builtinAIDecisions(notes: CorrectionNote[], options?: Partial<AudioDetectionSettings>): CorrectionDecision[] {
 	if (!activeModel) throw new Error('內建 AI 模型尚未完成更新');
+	const settings = normalizeAudioDetectionSettings(options);
 	return notes.map(note => {
-		let best: { target: number; confidence: number; evidence: number } | null = null;
+		let best: { target: number; confidence: number; evidence: number; strength: number } | null = null;
 		for (const target of note.targets) {
 			const neighbors = activeModel!.examples.map(example => ({ example, distance: distance(note, target, example) }))
 				.sort((a, b) => a.distance - b.distance).slice(0, 24);
-			let accepted = 0, rejected = 0;
+			let accepted = 0, rejected = 0, acceptedStrength = 0;
 			for (const neighbor of neighbors) {
 				const vote = Math.exp(-neighbor.distance * neighbor.distance) * neighbor.example.weight;
-				if (neighbor.example.accepted) accepted += vote; else rejected += vote;
+				if (neighbor.example.accepted) { accepted += vote; acceptedStrength += vote * neighbor.example.strength; } else rejected += vote;
 			}
 			const evidence = accepted + rejected;
 			const confidence = evidence ? accepted / evidence : 0;
 			if (!best || confidence > best.confidence || (confidence === best.confidence && Math.abs(target - note.center) < Math.abs(best.target - note.center))) {
-				best = { target, confidence, evidence };
+				best = { target, confidence, evidence, strength: accepted ? Math.max(0, Math.min(1.25, acceptedStrength / accepted)) : 1 };
 			}
 		}
-		return { id: note.id, targetMidi: best && best.evidence >= .05 && best.confidence >= .55 ? best.target : null };
+		return best && best.evidence >= .05 && best.confidence >= settings.builtinConfidencePercent / 100
+			? { id: note.id, targetMidi: best.target, strength: best.strength }
+			: { id: note.id, targetMidi: null };
 	});
 }

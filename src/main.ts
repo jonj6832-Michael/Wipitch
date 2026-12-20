@@ -1,10 +1,12 @@
 import { ruleMinimumDurationMs } from './model/rule-selection';
-import { installPitchBenchmark } from './application/pitch-benchmark';
-import { DisplayCoordinator } from './application/display-coordinator';
+import { installPitchBenchmark } from './ui/pitch-benchmark';
+import { DisplayCoordinator } from './ui/display-coordinator';
+import { PresentationState } from './application/presentation-state';
 import { createAIRegions, createManualAIRegion, manualSelectionBoundsAt, regionCurves, resetAIRegionToAI, reviewedAIRegions, syncAIRegion, type AIRegion } from './model/ai-regions';
 import { AIRegionOverlay } from './ui/ai-regions';
 import { installTrainingLibrary } from './ui/training-library';
-import { prepareTrainingPair, stageTrainingPair, storeRejectedTrainingPair, resetTrainingStaging, commitTrainingStaging } from './training/recorder';
+import { stageTrainingPair, storeTrainingFeedbackPair, resetTrainingStaging, commitTrainingStaging } from './training/recorder';
+import { prepareTrainingPair } from './ui/training-pair';
 import type { Diagnostics } from './dev/diagnostics';
 import { decodeFile, decodeAudio, fmtTime, type Source } from './audio/decode';
 import { detectLibrosaBeatHarmony } from './analysis/librosa-chords';
@@ -17,12 +19,15 @@ import { KEY_MODES, KEY_OPTIONS } from './model/keys';
 import { Player } from './engine/player';
 import { Renderer } from './engine/renderer';
 import { detectPitchParallel } from './analysis/pitch-parallel';
-import { createReferenceCache, createSpectralFluxOnsets, findOnset, type ReferenceCache, type ReferenceRhythm } from './analysis/reference-cache';
+import { beatsBelowPeakSlope, measureReferencePeakSlope, minimumGrabSlopeDbPerSec } from './analysis/reference-peak-slope';
+import { calibratedBeatConfirmationThreshold, createReferenceCache, createSpectralFluxOnsets, findOnsetCandidates, selectNearestOnsetCandidate, type ReferenceCache, type ReferenceRhythm } from './analysis/reference-cache';
 import { referenceBeatPreview } from './model/reference-beat-preview';
+import { resolveReferenceAnchorRange } from './model/reference-anchor-range';
 import { clearReferenceBeatsInRange, hasReferenceBeatsInRange, mergeReferenceBeats, referenceBeatInRange, referenceRhythmForRange, restoreReferenceBeats, shiftReferenceBeats, type ReferenceBeatRecord } from './model/reference-beat-table';
 import { referenceBeatGrid } from './model/reference-beat-grid';
 import { averageBarBpm } from './analysis/bar-tempo';
 import { hzToMidi, midiToName, type PitchTrack } from './analysis/swiftf0';
+import { a4HzFromCents, estimateReferenceTuning } from './model/pitch-tuning';
 import { Curves, LANES, LANE_IDS, PEN_RAMP_SEC, DEFAULT_PITCH_SLOPE_LIMIT, CURVE_HOP_SEC, CURVE_SUB, upsample, upsampleVoiced, type LaneId } from './model/curves';
 import { offsetLane, resetLane, resetAll, drawLane, flattenRange, fillGaps, limitSlope, slopeMarginFrames } from './model/edits';
 import { History } from './model/history';
@@ -55,6 +60,8 @@ import { DetectionControlsView } from './ui/detection-controls';
 import { LoadReportView } from './ui/load-report';
 import { WorkspaceLayoutView } from './ui/workspace-layout';
 import { GuideModeView } from './ui/guide-mode';
+import { ApplicationShellView } from './ui/application-shell';
+import { WaveformLayoutView } from './ui/waveform-layout';
 
 const el = {
 	stage: document.getElementById('stage')!,
@@ -128,6 +135,8 @@ const view = new ViewState();
 const waveform = new WaveformView(el.waveform, view);
 const refWave = new RefWaveformView(el.refwave, view);
 const pianoroll = new PianoRollView(el.pianoroll, view, el.pianoKeys);
+const pitchCalibrationButton = document.getElementById('reference-pitch-calibrate') as HTMLButtonElement;
+let referenceControlsReady = false;
 const editorOptions = new EditorOptionsView(document.getElementById('pitch-toolbar')!, {
 	keyChanged: value => {
 		pianoroll.setKeyFilter(KEY_OPTIONS.find(key => key.id === value) ?? null);
@@ -140,11 +149,12 @@ const globalControls = new GlobalControlsView(el.globalBar, {
 	changeRamp: setRampMilliseconds,
 	reset: lane => { void resetSelectionLane(lane); },
 	clearSelection: () => { clearSelection(); hint(''); },
-});
+}, document.getElementById('slope') as HTMLInputElement);
 const player = new Player();
 let renderer = new Renderer();
 const history = new History();
 const workState = new WorkState();
+const presentation = new PresentationState();
 const progressView = new ProgressView(document.getElementById('progress')!);
 let renderProgress: WorkTask | null = null;
 let backgroundTask: WorkTask | null = null;
@@ -167,11 +177,6 @@ let aiReview: {
 
 let stagedTrainingCount = 0;
 let trainingAsset: { id: string; name: string; size: number; lastModified: number } | null = null;
-const trainingStatus = document.createElement('div');
-trainingStatus.id = 'training-status';
-trainingStatus.setAttribute('role', 'status');
-trainingStatus.textContent = '手動修音記錄：匯出 WAV 時儲存';
-document.body.appendChild(trainingStatus);
 let track: PitchTrack | null = null;
 let curves: Curves | null = null;
 let selection: { start: number; end: number } | null = null;
@@ -201,6 +206,22 @@ let curveVoiced: Uint8Array | null = null;
  * （spike/onset-truth.mjs：+12 半音的階梯晚 20ms，起音前 20ms 平均差 504 cents）。
  */
 let pitchMidiFilled: Float32Array | null = null;
+/** 參考音軌量得的整體調音偏移；所有 MIDI 換算與 AI 目標共同使用。 */
+let referenceTuningCents = 0;
+
+function referenceA4Hz(): number { return a4HzFromCents(referenceTuningCents); }
+
+function applyReferenceTuning(cents: number) {
+	referenceTuningCents = Math.max(-50, Math.min(50, Number.isFinite(cents) ? cents : 0));
+	const a4Hz = referenceA4Hz();
+	pianoroll.setReferenceA4Hz(a4Hz);
+	if (track) {
+		pitchMidi = upsample(track.f0.map(hz => hzToMidi(hz, a4Hz)));
+		pitchMidiFilled = curveVoiced ? fillGaps(pitchMidi, curveVoiced, 0, pitchMidi.length) : null;
+	}
+	const output = document.getElementById('reference-pitch-calibration') as HTMLOutputElement | null;
+	if (output) output.textContent = `A4 ${a4Hz.toFixed(1)} Hz（${referenceTuningCents >= 0 ? '+' : ''}${referenceTuningCents.toFixed(1)} cents）`;
+}
 
 /**
  * 目前選取範圍在「還沒被面板參數改動」時的曲線狀態。
@@ -220,7 +241,10 @@ const inspector = new EditInspectorView(document.getElementById('panel')!, {
 /** 面板上的活參數。狀態由顯示模組保存，應用層只讀取快照進行曲線運算。 */
 const params = inspector.params;
 
-const status = (msg: string) => { headerPanel.setStatus(msg); };
+const status = (msg: string) => { presentation.setStatus(msg); };
+const setTrainingStatus = (msg: string) => { presentation.setTrainingStatus(msg); };
+const setReferenceStatus = (msg: string) => { presentation.setReferenceStatus(msg); };
+const setAIStatus = (msg: string) => { presentation.setAIStatus(msg); };
 
 // ── 兩個時間軸 ──────────────────────────────────────────────────────────
 //
@@ -285,12 +309,12 @@ function finishRenderProgress(label: string, error = false) {
 	renderProgress?.finish(label, error);
 	renderProgress = null;
 }
-const hint = (msg: string) => { headerPanel.setHint(msg); };
+const hint = (msg: string) => { presentation.setHint(msg); };
 bindPianoAudition(el.pianoKeys, midi => pianoroll.setPressedMidi(midi), error => {
 	hint(`琴鍵試聽失敗：${error instanceof Error ? error.message : String(error)}`);
 }, loading => {
 	hint(loading ? '鋼琴音色載入中…' : '鋼琴音色載入結束，可按琴鍵試聽。');
-});
+}, referenceA4Hz);
 
 // ── 載入 ────────────────────────────────────────────────────────────────
 
@@ -322,6 +346,7 @@ async function load(file: File, absolutePath: string | null = null, writebackPat
 
 async function loadOnce(file: File, progress: WorkTask, assetId: string,
 	expected?:{audioSize?:number;audioSha256?:string;sampleRate:number;duration:number}): Promise<boolean> {
+	const preservedReferenceName = ref.name;
 	const previousAIReady=aiReady;
 	const previousBaseInfo=baseInfo;
 	aiReady = false;
@@ -371,7 +396,7 @@ async function loadOnce(file: File, progress: WorkTask, assetId: string,
 		failureLabel = '音高顯示初始化失敗';
 		const candidateTrack=result.track;
 		const candidateCurves=new Curves(candidateTrack.length*CURVE_SUB);
-		const candidatePitchMidi=upsample(candidateTrack.f0.map(hzToMidi));
+		const candidatePitchMidi=upsample(candidateTrack.f0.map(hz => hzToMidi(hz, referenceA4Hz())));
 		const candidateVoiced=upsampleVoiced(candidateTrack.voiced);
 		const candidateFilled=fillGaps(candidatePitchMidi,candidateVoiced,0,candidatePitchMidi.length);
 		progress.update('初始化音訊引擎');
@@ -388,20 +413,24 @@ async function loadOnce(file: File, progress: WorkTask, assetId: string,
 		pitchMidi=candidatePitchMidi;curveVoiced=candidateVoiced;pitchMidiFilled=candidateFilled;
 		aiRegions=[];aiReview=null;aiOverlay.clear();aiPreviewCurves=null;
 		stagedTrainingCount=0;trainingAsset=null;
-		trainingStatus.textContent='AI 訓練暫存已清空，等待手動修音';
-		clearSelection();selectedAnchors.clear();detectionBar.set(null);removeReference(false);
+		setTrainingStatus('AI 訓練暫存已清空，等待手動修音');
+		// 主音檔與參考音軌是兩個獨立資產。更換主音檔只重建主音檔狀態，
+		// 既有參考音軌、拍點、錨點與和弦紀錄全部保留。
+		clearSelection();selectedAnchors.clear();detectionBar.set(null);
 		history.reset(curves);syncRampInputs();pianoroll.setTrack(track);
 		view.duration=source.duration;view.fit(el.waveform.clientWidth||1200);waveform.setSource(source);
 		player.setAudio(renderer.rendered,renderer.sampleRate);
-		el.stage.hidden=false;el.globalBar.hidden=false;transport.setEnabled(true);
-		headerPanel.setActions({ canOpenAudio: true, canOpenProject: true, canExport: true,
+		presentation.patch({ loaded: true });
+		headerPanel.setActions({ canOpenAudio: true, audioLoaded: true, canOpenProject: true, canExport: true,
 			canOverwrite: false, canSave: true });
 		diagnostics?.applyViewParams();
 		status(baseInfo);
 		progress.finish('讀取與音高分析完成');
 		success = true;
 		aiReady = true;
-		hint('拖曳選取一段，用面板調整；1/2/3 切換音高・音量・Formant，B 切畫筆');
+		hint(preservedReferenceName
+			? `已更換主音檔；參考音軌 ${preservedReferenceName} 的拍點與和弦已保留`
+			: '拖曳選取一段，用面板調整；1/2/3 切換音高・音量・Formant，B 切畫筆');
 	} catch (e) {
 		const message = `${failureLabel}：${e instanceof Error ? e.message : String(e)}`;
 		baseInfo=previousBaseInfo;
@@ -450,12 +479,12 @@ async function openLocalAudio() {
 document.addEventListener('dragover', e => {
 	e.preventDefault();
 	if (e.dataTransfer) e.dataTransfer.dropEffect = !workState.canStart('load') ? 'none' : 'copy';
-	document.body.classList.toggle('dragging', workState.canStart('load'));
+	presentation.patch({ dragging: workState.canStart('load') });
 });
-document.addEventListener('dragleave', e => { if (e.relatedTarget === null) document.body.classList.remove('dragging'); });
+document.addEventListener('dragleave', e => { if (e.relatedTarget === null) presentation.patch({ dragging: false }); });
 document.addEventListener('drop', e => {
 	e.preventDefault();
-	document.body.classList.remove('dragging');
+	presentation.patch({ dragging: false });
 	const f = e.dataTransfer?.files?.[0];
 	if (f) load(f);
 });
@@ -508,6 +537,10 @@ const transport = new TransportView(document.querySelector<HTMLElement>('header 
 	toggleLoop,
 	toggleFollow,
 });
+const applicationShell = new ApplicationShellView({
+	header: headerPanel, aiToolbar, transport, stage: el.stage, globalBar: el.globalBar, waveform: el.waveform,
+});
+applicationShell.render(presentation.snapshot);
 syncPlayButton();
 
 // ── 工具與 lane 切換 ────────────────────────────────────────────────────
@@ -821,7 +854,7 @@ el.waveform.addEventListener('pointermove', e => {
 	if (!anchorDrag) {
 		// 滑到錨點把手上 = 顯示可以左右拖；其他地方交還給 CSS（畫筆模式有自己的游標）
 		const x = e.clientX - el.waveform.getBoundingClientRect().left;
-		el.waveform.style.cursor = curves && anchorAtX(x) !== null ? 'ew-resize' : '';
+		presentation.patch({ waveformCursor: curves && anchorAtX(x) !== null ? 'ew-resize' : '' });
 		return;
 	}
 	dragAnchorsTo(e.clientX - el.waveform.getBoundingClientRect().left);
@@ -1043,6 +1076,7 @@ function selectionChanged() {
 	const none = !selection || !curves;
 	globalControls.setSelectionActive(!none);
 	syncToolbar();
+	if (referenceControlsReady) syncReferenceButton();
 	if (!selection || !curves) {
 		inspector.setSelectionLabel('尚未選取');
 		selBase = null;
@@ -1214,19 +1248,20 @@ async function exportWav() {
   downloadBlob(wav, name);
   try {
    task.update('將暫存資料搬入 AI 訓練資料庫');
-   trainingStatus.textContent = '正在搬移 AI 訓練暫存資料…';
+   setTrainingStatus('正在搬移 AI 訓練暫存資料…');
    const committed = trainingAsset ? await commitTrainingStaging(trainingAsset.id) : { count:0, categories:{ manual:0, adjusted:0, rejected:0 } };
    const saved = committed.count;
    stagedTrainingCount = 0;
-   trainingStatus.textContent = saved
+   const trainingMessage = saved
     ? `AI 訓練資料：已搬移 ${saved} 筆（手動 ${committed.categories.manual}、人工調整 AI ${committed.categories.adjusted}）`
     : 'AI 訓練資料：暫存目錄沒有目前音檔的待存記錄';
+   setTrainingStatus(trainingMessage);
    window.dispatchEvent(new CustomEvent('wipitch-training-committed'));
-   hint(`已啟動 ${name} 下載；${trainingStatus.textContent}`);
+   hint(`已啟動 ${name} 下載；${trainingMessage}`);
    task.finish('WAV 下載已啟動，訓練資料儲存完成');
   } catch (error) {
    const message = `WAV 下載已啟動，但訓練資料未全部保存：${error instanceof Error ? error.message : String(error)}。請再次匯出以重試`;
-   trainingStatus.textContent = message;
+   setTrainingStatus(message);
    hint(message); task.finish(message, true);
   }
 	} catch (error) {
@@ -1279,9 +1314,14 @@ function createProjectText():string{
 		fileSize:ref.fileSize??undefined,lastModified:ref.lastModified??undefined,
 		gainDb: ref.gainDb, muted: ref.muted, offsetSec: ref.offsetSec,
 		beatAnchorSec: ref.beatAnchorSec ?? ref.beatAnchorSecs.at(-1) ?? null, beatAnchorSecs: ref.beatAnchorSecs,
+		beatAnchorCalibrations: ref.beatAnchorCalibrations.map(item => ({ ...item })),
 		tempoBpm: Number(tempoBpm.value),tempoMeter: tempoMeter.value, tempoTolerancePercent: Number(tempoTolerance.value),
 		instrumentProfile:referenceInstrumentProfile.value==='rhythm'?'rhythm':'melody',
+		melodyRiseMs: Number(melodyRiseMs.value), rhythmRiseMs: Number(rhythmRiseMs.value),
 		onsetProminenceThreshold: Number(onsetProminence.value),beatConfirmationThreshold: Number(beatConfirmation.value),
+		referenceGrabRiseDb: Number(referenceGrabRiseDb.value),
+		referenceHarmonyEnabled: referenceHarmonyEnabled.checked,
+		referenceTuningCents,
 		barStartsSec: referenceBarStarts, virtualBarStartsSec: referenceVirtualBarStarts,
 		beatRecords: referenceBeatRecords } : pendingRefSettings ?? undefined;
 	return serialize(curves, source.name, sourceAbsolutePath, source.sampleRate, source.duration, renderer.formantFollow,
@@ -1345,8 +1385,12 @@ async function openProject(f: File,reuseLoadedAudio=false) {
 			if (bgSaved.tempoMeter) tempoMeter.value = bgSaved.tempoMeter;
 			if (bgSaved.tempoTolerancePercent) tempoTolerance.value = String(bgSaved.tempoTolerancePercent);
 			if (bgSaved.instrumentProfile==='rhythm'||bgSaved.instrumentProfile==='melody') referenceInstrumentProfile.value=bgSaved.instrumentProfile;
+			restoreRiseTimes(bgSaved);
 			if (bgSaved.onsetProminenceThreshold) onsetProminence.value = String(bgSaved.onsetProminenceThreshold);
+			if (bgSaved.referenceGrabRiseDb !== undefined) referenceGrabRiseDb.value = String(bgSaved.referenceGrabRiseDb);
 			if (bgSaved.beatConfirmationThreshold) beatConfirmation.value = String(bgSaved.beatConfirmationThreshold);
+			if (bgSaved.referenceHarmonyEnabled !== undefined) referenceHarmonyEnabled.checked = bgSaved.referenceHarmonyEnabled;
+			applyReferenceTuning(bgSaved.referenceTuningCents ?? 0);
 			if (ref.beatAnchorSec !== null && referenceBarStarts.length) syncedReferenceRhythm = {
 				bpm: Number(tempoBpm.value), meter: tempoMeter.value, anchorSec: ref.beatAnchorSec,
 				barStartsSec: [...referenceBarStarts], virtualBarStartsSec: [...referenceVirtualBarStarts],
@@ -1378,7 +1422,7 @@ function describeTarget(amount: number): string {
 	const s = srcSel()!;
 	const i0 = Math.round(s.start / 0.016), i1 = Math.round(s.end / 0.016);
 	for (let i = i0; i < i1 && i < track.length; i++) {
-		if (track.voiced[i]) { sum += hzToMidi(track.f0[i]); n++; }
+		if (track.voiced[i]) { sum += hzToMidi(track.f0[i], referenceA4Hz()); n++; }
 	}
 	if (!n) return '';
 	const midi = sum / n + amount;
@@ -1432,22 +1476,22 @@ async function rerender(fromSec: number, toSec: number, label: string, manualRan
    const run=aiReview.runs.find(candidate=>rangesOverlap(candidate.input.range,manualRange))??aiReview.runs.at(-1);
    if(run)aiReview.sources.set(region.id,{input:run.input,proposal:before.clone(),keyLabel:run.keyLabel});
    if(capture)aiReview.audio.set(region.id,{start:clipStart,end:clipEnd,channels:beforeAudio});
-   trainingStatus.textContent=exceedsTrainingLimit
+   setTrainingStatus(exceedsTrainingLimit
     ? '人工黃框已建立；範圍超過 5 秒，完成工作時會依既有黃框規則略過訓練資料'
-    : '人工黃框已建立；完成工作時會與其他人工調整黃框一起保存為 AI 訓練資料';
+    : '人工黃框已建立；完成工作時會與其他人工調整黃框一起保存為 AI 訓練資料');
   }
   if (manualRange && changedPitch && exceedsTrainingLimit && !createsManualAIRegion) {
-   trainingStatus.textContent = '本次修改範圍超過 5 秒，不記錄訓練資料；修音已完成';
+   setTrainingStatus('本次修改範圍超過 5 秒，不記錄訓練資料；修音已完成');
   }
   if (capture&&!createsManualAIRegion) {
-   trainingStatus.textContent = '手動修音記錄：正在暫存本次修改…';
+   setTrainingStatus('手動修音記錄：正在暫存本次修改…');
    try {
     const pair = await prepareTrainingPair({ before: before!, after: afterCurves, beforeAudio, afterAudio: cut(),
      midi: pitchMidi!, voiced: curveVoiced!, start: clipStart, end: clipEnd, sampleRate: sr, key: selectedKey, metadata });
     await stageTrainingPair(pair);
     stagedTrainingCount++;
-    trainingStatus.textContent = `手動修音記錄：已暫存 ${stagedTrainingCount} 筆，資料位於 AI訓練暫存，匯出 WAV 時搬移`;
-   } catch (error) { trainingStatus.textContent = `手動修音記錄暫存失敗：${error instanceof Error ? error.message : error}；修音結果仍保留`; }
+    setTrainingStatus(`手動修音記錄：已暫存 ${stagedTrainingCount} 筆，資料位於 AI訓練暫存，匯出 WAV 時搬移`);
+   } catch (error) { setTrainingStatus(`手動修音記錄暫存失敗：${error instanceof Error ? error.message : error}；修音結果仍保留`); }
   }
 		hint(`${label}：完成（${(performance.now() - t0).toFixed(0)}ms）`);
 		finishRenderProgress(`${label}算繪完成`);
@@ -1548,11 +1592,11 @@ for (const canvas of [el.waveform, el.refwave]) {
 		const ctrl = e.ctrlKey || e.metaKey;
 		// 波形軌上 Alt+滾輪 = 放大波形（只影響顯示）
 		if (canvas === el.waveform && e.altKey) {
-			setAmpZoom(waveform.ampZoom * Math.exp(-d * 0.002));
+			waveformLayout.setMainZoom(waveform.ampZoom * Math.exp(-d * 0.002));
 			return;
 		}
 		if (canvas === el.refwave && e.altKey) {
-			setRefAmpZoom(refWave.ampZoom * Math.exp(-d * 0.002));
+			waveformLayout.setReferenceZoom(refWave.ampZoom * Math.exp(-d * 0.002));
 			return;
 		}
 		if (ctrl) view.zoomAt(x, Math.exp(d * 0.003), w);
@@ -1578,72 +1622,17 @@ const vbar = new RangeBar(el.vbar, 'v', {
 	fit: () => pianoroll.fitV(),
 });
 
-// ── 波形放大與波形軌高度 ────────────────────────────────────────────────
+// ── 波形顯示控制 ────────────────────────────────────────────────────────
+const waveformLayout = new WaveformLayoutView({
+	stage: el.stage, hbar: el.hbar, waveform: el.waveform, referenceWaveform: el.refwave,
+	waveSplitter: el.waveSplitter, referenceSplitter: el.refSplitter,
+	mainZoom: el.ampZoom, referenceZoom: el.refAmpZoom,
+}, {
+	mainZoomChanged: zoom => { waveform.ampZoom = zoom; hint(`波形放大 ${zoom.toFixed(2)}×（只影響顯示）`); },
+	referenceZoomChanged: zoom => { refWave.ampZoom = zoom; hint(`參考音軌波形放大 ${zoom.toFixed(2)}×（只影響顯示）`); },
+});
 
-/** 放大倍率與滑桿位置的換算：對數刻度 0.25× ~ 100×（100× ≈ +40dB） */
-const AMP_MIN = 0.25, AMP_MAX = 100;
-const ampToFraction = (z: number) => Math.log(z / AMP_MIN) / Math.log(AMP_MAX / AMP_MIN);
-const fractionToAmp = (f: number) => AMP_MIN * Math.pow(AMP_MAX / AMP_MIN, f);
-
-function setAmpZoom(z: number) {
-	waveform.ampZoom = Math.max(AMP_MIN, Math.min(AMP_MAX, z));
-	el.ampZoom.value = String(ampToFraction(waveform.ampZoom));
-	hint(`波形放大 ${waveform.ampZoom.toFixed(2)}×（只影響顯示）`);
-}
-el.ampZoom.value = String(ampToFraction(1));
-el.ampZoom.addEventListener('input', () => setAmpZoom(fractionToAmp(parseFloat(el.ampZoom.value))));
-el.ampZoom.addEventListener('dblclick', () => setAmpZoom(1));
-
-const TRACK_MIN_PX = 40;
-
-/**
- * 分隔線拖曳改軌道高度（主波形、參考音軌各一條）。
- * 唯一的限制是每個軌道都還看得到一點。高度記在 localStorage。
- */
-function makeSplitter(splitter: HTMLElement, canvas: HTMLCanvasElement, other: HTMLCanvasElement,
-	cssVar: string, key: string, def: number) {
-	const set = (px: number) => {
-		const main = el.stage;
-		const max = Math.max(TRACK_MIN_PX, main.clientHeight - el.waveSplitter.clientHeight - el.refSplitter.clientHeight - el.hbar.parentElement!.clientHeight
-			- other.clientHeight - TRACK_MIN_PX);
-		const h = Math.round(Math.max(TRACK_MIN_PX, Math.min(max, px)));
-		main.style.setProperty(cssVar, `${h}px`);
-		try { localStorage.setItem(key, String(h)); } catch { /* 私密模式等 */ }
-	};
-	try {
-		const saved = parseFloat(localStorage.getItem(key) || '');
-		if (saved > 0) el.stage.style.setProperty(cssVar, `${saved}px`);
-	} catch { /* 讀不到就用預設 */ }
-
-	let drag: { startY: number; startH: number } | null = null;
-	splitter.addEventListener('pointerdown', e => {
-		drag = { startY: e.clientY, startH: canvas.clientHeight };
-		splitter.setPointerCapture(e.pointerId);
-	});
-	splitter.addEventListener('pointermove', e => {
-		if (!drag) return;
-		// 往上拖 = 下面的軌道變高
-		set(drag.startH - (e.clientY - drag.startY));
-	});
-	splitter.addEventListener('pointerup', e => {
-		drag = null;
-		splitter.releasePointerCapture(e.pointerId);
-	});
-	splitter.addEventListener('dblclick', () => set(def));
-}
-makeSplitter(el.waveSplitter, el.waveform, el.refwave, '--wave-h', 'wipitch.waveHeight', 150);
-makeSplitter(el.refSplitter, el.refwave, el.waveform, '--ref-h', 'wipitch.refHeight', 60);
-
-function setRefAmpZoom(z: number) {
-	refWave.ampZoom = Math.max(AMP_MIN, Math.min(AMP_MAX, z));
-	el.refAmpZoom.value = String(ampToFraction(refWave.ampZoom));
-	hint(`參考音軌波形放大 ${refWave.ampZoom.toFixed(2)}×（只影響顯示）`);
-}
-el.refAmpZoom.value = String(ampToFraction(1));
-el.refAmpZoom.addEventListener('input', () => setRefAmpZoom(fractionToAmp(parseFloat(el.refAmpZoom.value))));
-el.refAmpZoom.addEventListener('dblclick', () => setRefAmpZoom(1));
-
-let refBeatDrag: { pointerId: number; firstBeatSec: number; original: ReferenceBeatRecord[]; bars: number[]; virtualBars: number[]; anchors: number[]; startTime: number; moved:boolean } | null = null;
+let refBeatDrag: { pointerId: number; firstBeatSec: number; original: ReferenceBeatRecord[]; bars: number[]; virtualBars: number[]; anchors: number[]; calibrations: { timeSec:number; score:number }[]; startTime: number; moved:boolean } | null = null;
 function editReferenceChord(row:ReferenceBeatRecord){
 	const entered=window.prompt('輸入此拍的和弦；留空可清除和弦',row.chord??'');
 	if(entered===null)return;
@@ -1660,7 +1649,7 @@ function editReferenceChord(row:ReferenceBeatRecord){
 	if(syncedReferenceRhythm?.beatHarmony){const beat=syncedReferenceRhythm.beatHarmony.reduce<typeof syncedReferenceRhythm.beatHarmony[number]|undefined>((nearest,candidate)=>
 		Math.abs(candidate.timeSec-row.timeSec)<Math.abs((nearest?.timeSec??Infinity)-row.timeSec)?candidate:nearest,undefined);
 		if(beat&&Math.abs(beat.timeSec-row.timeSec)<.05){beat.chord=row.chord;beat.pitchClasses=[...row.pitchClasses];beat.pitchNames=[...row.pitchNames];}}
-	document.getElementById('ref-beat-status')!.textContent=`已人工修改 ${fmtTime(row.timeSec)} 的和弦${chord?`為 ${chord}`:'（已清除）'}`;
+	setReferenceStatus(`已人工修改 ${fmtTime(row.timeSec)} 的和弦${chord?`為 ${chord}`:'（已清除）'}`);
 	hint('和弦已人工修改；底色保留原標記顏色、文字改為白色，並會寫入檢測檔案');
 }
 function referenceBeatAtPointer(e:PointerEvent):ReferenceBeatRecord|null{
@@ -1682,7 +1671,8 @@ el.refwave.addEventListener('pointerdown', e => {
 		if(marker&&marker.beatInBar!==1){editReferenceChord(marker);return;}
 		if(marker) {
 			refBeatDrag = { pointerId: e.pointerId, firstBeatSec:marker.timeSec, original: referenceBeatRecords,
-				bars: [...referenceBarStarts], virtualBars: [...referenceVirtualBarStarts], anchors: [...ref.beatAnchorSecs], startTime: t,moved:false };
+				bars: [...referenceBarStarts], virtualBars: [...referenceVirtualBarStarts], anchors: [...ref.beatAnchorSecs],
+				calibrations: ref.beatAnchorCalibrations.map(item => ({ ...item })), startTime: t,moved:false };
 			el.refwave.setPointerCapture(e.pointerId);
 			return;
 		}
@@ -1712,6 +1702,8 @@ el.refwave.addEventListener('pointermove', e => {
 		referenceBarStarts = drag.bars.map(bar => bar >= drag.firstBeatSec - 0.001 ? bar + shift : bar);
 		referenceVirtualBarStarts = drag.virtualBars.map(bar => bar >= drag.firstBeatSec - 0.001 ? bar + shift : bar);
 		ref.beatAnchorSecs = drag.anchors.map(anchor => anchor >= drag.firstBeatSec - 0.001 ? anchor + shift : anchor);
+		ref.beatAnchorCalibrations = drag.calibrations.map(item => item.timeSec >= drag.firstBeatSec - 0.001
+			? { ...item, timeSec: item.timeSec + shift } : item);
 		ref.beatAnchorSec = referenceAnchorInRange(currentDetectionRange()) ?? ref.beatAnchorSecs.at(-1) ?? null;
 		hint(`第一拍偏移 ${shift >= 0 ? '+' : ''}${Math.round(shift * 1000)} ms；後續拍點同步調整`);
 		return;
@@ -1727,7 +1719,7 @@ el.refwave.addEventListener('pointerup', e => {
 			anchorSec: ref.beatAnchorSec ?? syncedReferenceRhythm.anchorSec, barStartsSec: [...referenceBarStarts],
 			virtualBarStartsSec: [...referenceVirtualBarStarts] };
 		const average = averageBarBpm(referenceBarStarts, Number(tempoBpm.value), tempoMeter.value);
-		if (average !== null && !averageBpmOutput.hidden) averageBpmOutput.textContent = `範圍平均 BPM ${average.toFixed(1)}`;
+		if (average !== null && presentation.snapshot.referenceAverageBpm !== null) presentation.setReferenceAverageBpm(`範圍平均 BPM ${average.toFixed(1)}`);
 		if(!drag.moved){const row=referenceBeatRecords.reduce<ReferenceBeatRecord|null>((nearest,candidate)=>
 			Math.abs(candidate.timeSec-drag.firstBeatSec)<Math.abs((nearest?.timeSec??Infinity)-drag.firstBeatSec)?candidate:nearest,null);if(row)editReferenceChord(row);}
 		return;
@@ -1740,6 +1732,7 @@ el.refwave.addEventListener('pointercancel', e => {
 	referenceVirtualBarStarts = refBeatDrag.virtualBars;
 	referenceBeatRecords = refBeatDrag.original;
 	ref.beatAnchorSecs = refBeatDrag.anchors;
+	ref.beatAnchorCalibrations = refBeatDrag.calibrations;
 	ref.beatAnchorSec = referenceAnchorInRange(currentDetectionRange()) ?? ref.beatAnchorSecs.at(-1) ?? null;
 	refBeatDrag = null;
 });
@@ -1751,7 +1744,8 @@ el.refwave.addEventListener('pointercancel', e => {
 
 const ref = { name: null as string | null, fileSize: null as number | null, lastModified: null as number | null,
 	gainDb: 0, muted: false, offsetSec: 0,
-	beatAnchorSec: null as number | null, beatAnchorSecs: [] as number[] };
+	beatAnchorSec: null as number | null, beatAnchorSecs: [] as number[],
+	beatAnchorCalibrations: [] as { timeSec:number; score:number }[] };
 let referenceCache: ReferenceCache | null = null;
 let rhythmGeneration = 0;
 let referenceBarStarts: number[] = [];
@@ -1761,9 +1755,37 @@ let referenceBeatsCommitted = false;
 let lastReferenceAnalysisRange: { start: number; end: number } | null = null;
 let refAudio: { channels: Float32Array[]; sampleRate: number } | null = null;
 let syncedReferenceRhythm: ReferenceRhythm | null = null;
-const averageBpmOutput = document.getElementById('ref-average-bpm') as HTMLOutputElement;
 const anchorButton = document.getElementById('ref-anchor-set') as HTMLButtonElement;
 const clearBeatButton = document.getElementById('ref-beat-clear') as HTMLButtonElement;
+
+pitchCalibrationButton.addEventListener('click', () => { void calibrateReferencePitch(); });
+
+async function calibrateReferencePitch(): Promise<void> {
+	if (!referenceCache || !ref.name) { hint('請先載入參考音軌'); return; }
+	if (!selection || selection.end <= selection.start) { hint('請先直接在參考音軌拖曳框選音高清楚的範圍'); return; }
+	if (aiRegions.length) { hint('請先完成目前 AI 修音工作，再修改基準音高'); return; }
+	const start = Math.max(0, selection.start - ref.offsetSec);
+	const end = Math.min(referenceCache.duration, selection.end - ref.offsetSec);
+	if (end - start < 0.25) { hint('參考音軌有效選取範圍至少需要 250ms'); return; }
+	const task = workState.tryBegin('reference-pitch', '分析參考音軌基準音高');
+	if (!task) { hint('目前工作尚未完成，請稍後再校正基準音高'); return; }
+	syncReferenceButton();
+	try {
+		const audio = referenceCache.mono16k.slice(Math.floor(start * 16000), Math.ceil(end * 16000));
+		const detected = await detectPitchParallel(audio, {
+			mode: computeControl.mode, workerLimit: 1, segmentCount: 1,
+			onStage: stage => task.update(stage),
+			onProgress: fraction => task.update('分析參考音軌基準音高', fraction),
+		});
+		const estimate = estimateReferenceTuning(detected);
+		applyReferenceTuning(estimate.cents);
+		hint(`基準音高已修正：A4 ${estimate.a4Hz.toFixed(2)} Hz（${estimate.cents >= 0 ? '+' : ''}${estimate.cents.toFixed(1)} cents）；鋼琴鍵與後續 AI 修正已同步套用`);
+		task.finish(`基準音高已修正為 A4 ${estimate.a4Hz.toFixed(2)} Hz`);
+	} catch (error) {
+		const message = `基準音高修正失敗：${error instanceof Error ? error.message : String(error)}`;
+		hint(message); task.finish(message, true);
+	} finally { task.finish('基準音高校正結束'); syncReferenceButton(); }
+}
 
 function currentDetectionRange(): { start: number; end: number } | null {
 	const range = detectionBar.range;
@@ -1775,15 +1797,26 @@ function referenceAnchorInRange(range: { start: number; end: number } | null): n
 	return ref.beatAnchorSecs.find(anchor => referenceBeatInRange(anchor, range)) ?? null;
 }
 
-function setReferenceAnchor(range: { start: number; end: number }, anchor: number): void {
+function referenceAnchorCalibrationInRange(range: { start: number; end: number } | null): { timeSec:number; score:number } | null {
+	if (!range) return null;
+	return ref.beatAnchorCalibrations.find(item => referenceBeatInRange(item.timeSec, range)) ?? null;
+}
+
+function setReferenceAnchor(range: { start: number; end: number }, anchor: number, calibrationScore?: number | null): void {
+	const previousCalibration = referenceAnchorCalibrationInRange(range);
 	ref.beatAnchorSecs = ref.beatAnchorSecs.filter(previous => !referenceBeatInRange(previous, range));
+	ref.beatAnchorCalibrations = ref.beatAnchorCalibrations.filter(item => !referenceBeatInRange(item.timeSec, range));
 	ref.beatAnchorSecs.push(anchor);
 	ref.beatAnchorSecs.sort((a, b) => a - b);
+	const score = calibrationScore === undefined ? previousCalibration?.score : calibrationScore;
+	if (Number.isFinite(score)) ref.beatAnchorCalibrations.push({ timeSec: anchor, score: score as number });
+	ref.beatAnchorCalibrations.sort((a, b) => a.timeSec - b.timeSec);
 	ref.beatAnchorSec = anchor;
 }
 
 function clearReferenceAnchors(range: { start: number; end: number }): void {
 	ref.beatAnchorSecs = ref.beatAnchorSecs.filter(anchor => !referenceBeatInRange(anchor, range));
+	ref.beatAnchorCalibrations = ref.beatAnchorCalibrations.filter(item => !referenceBeatInRange(item.timeSec, range));
 	ref.beatAnchorSec = referenceAnchorInRange(currentDetectionRange()) ?? ref.beatAnchorSecs.at(-1) ?? null;
 }
 
@@ -1792,6 +1825,9 @@ function restoreReferenceAnchors(settings: BackgroundSettings): void {
 	const saved = multiple.length ? multiple
 		: (Number.isFinite(settings.beatAnchorSec) ? [settings.beatAnchorSec as number] : []);
 	ref.beatAnchorSecs = [...new Set(saved)].sort((a, b) => a - b);
+	ref.beatAnchorCalibrations = (settings.beatAnchorCalibrations ?? [])
+		.filter(item => Number.isFinite(item?.timeSec) && Number.isFinite(item?.score) && item.score >= 0 && item.score <= 1)
+		.map(item => ({ timeSec:item.timeSec, score:item.score })).sort((a, b) => a.timeSec - b.timeSec);
 	ref.beatAnchorSec = referenceAnchorInRange(currentDetectionRange()) ?? ref.beatAnchorSecs.at(-1) ?? null;
 }
 
@@ -1813,19 +1849,29 @@ function clearReferenceBeatRange(range: { start: number; end: number }): number 
 	referenceBeatsCommitted = false;
 	syncedReferenceRhythm = null;
 	lastReferenceAnalysisRange = null;
-	averageBpmOutput.hidden = true;
-	averageBpmOutput.textContent = '';
-	document.getElementById('ref-beat-status')!.textContent = referenceBeatRecords.length
+	presentation.setReferenceAverageBpm(null);
+	setReferenceStatus(referenceBeatRecords.length
 		? `已記錄 ${referenceBeatRecords.length} 拍 · 目前範圍已清除`
-		: '目前檢測範圍的節拍已清除';
+		: '目前檢測範圍的節拍已清除');
 	syncRefUi();
 	return before - referenceBeatRecords.length;
 }
 
+/** 錨定候選必須容得下目前邊界過渡。峰值斜率使用獨立的 dB/s 門檻判定。 */
+function referenceAnchorRegionEligible(timeSec: number, range: { start: number; end: number }): boolean {
+	if (!curves) return false;
+	const ramp = curves.rampSec.pitch;
+	return timeSec - ramp >= range.start && timeSec + ramp <= range.end;
+}
+
 anchorButton.addEventListener('click', () => {
 	if (!referenceCache || workState.blocksEditing) { hint('請先載入參考音軌並等待前景工作完成'); return; }
-	const range = currentDetectionRange();
-	if (!range) { hint('請先在檢測列標示要錨定的範圍'); return; }
+	const activeReferenceCache = referenceCache;
+	const resolved = resolveReferenceAnchorRange(currentDetectionRange(), selection,
+		{ start: view.startSec, end: view.xToTime(el.refwave.clientWidth) }, ref.offsetSec, referenceCache.duration, outDuration());
+	if (!resolved) { hint('參考音軌與主時間軸沒有可錨定的重疊範圍'); return; }
+	const range = resolved.range;
+	if (!currentDetectionRange()) detectionBar.set(range);
 	const redline = player.position;
 	if (!referenceBeatInRange(redline, range)) { hint('請先把播放紅線移到檢測範圍內再錨定'); return; }
 	let replaced = false;
@@ -1837,16 +1883,26 @@ anchorButton.addEventListener('click', () => {
 	const localStart = Math.max(0, referenceTime - 0.7), localEnd = Math.min(referenceCache.duration, referenceTime + 0.7);
 	const localAudio = referenceCache.mono16k.slice(Math.floor(localStart * 16000), Math.ceil(localEnd * 16000));
 	const localCache: ReferenceCache = { mono16k: localAudio, onsets: createSpectralFluxOnsets(localAudio), duration: localAudio.length / 16000 };
-	const localOnset = findOnset(localCache, referenceTime - localStart, 0.5, 0, localCache.duration,
-		Number(onsetProminence.value), Number(beatConfirmation.value));
-	const onset = localOnset === null ? null : localOnset + localStart;
+	const preferred = referenceTime - localStart;
+	// 人工紅線是主要意圖：先套用邊界／變化率條件，再由近到遠找起音；強峰不能讓遠處候選插隊。
+	const anchorCandidates = findOnsetCandidates(localCache, preferred - 0.5, preferred + 0.5, preferred,
+		0, localCache.duration, 64, Number(onsetProminence.value));
+	const anchorCandidate = selectNearestOnsetCandidate(anchorCandidates, preferred, candidate =>
+		referenceAnchorRegionEligible(candidate.timeSec + localStart + ref.offsetSec, range)
+		&& (measureReferencePeakSlope(activeReferenceCache.mono16k, 16000, candidate.timeSec + localStart,
+			curves?.rampSec.pitch ?? .1)?.dbPerSec ?? -Infinity) >= minimumGrabSlopeDbPerSec(
+				Number(referenceGrabRiseDb.value), curves?.rampSec.pitch ?? .1));
+	const onset = anchorCandidate === null ? null : anchorCandidate.timeSec + localStart;
 	const snapped = onset === null ? redline : onset + ref.offsetSec;
-	setReferenceAnchor(range, referenceBeatInRange(snapped, range) ? snapped : redline);
+	const anchor = referenceBeatInRange(snapped, range) ? snapped : redline;
+	const calibrationScore = anchor === snapped ? anchorCandidate?.score ?? null : null;
+	setReferenceAnchor(range, anchor, calibrationScore);
 	rebuildReferenceBars();
 	syncRefUi();
+	const calibratedThreshold = calibratedBeatConfirmationThreshold(calibrationScore, Number(beatConfirmation.value));
 	hint(`${replaced ? '已清除檢測範圍原有拍點並重新錨定；' : ''}${onset === null
-		? '紅線左右 0.5 秒內未找到明確起音，暫以紅線錨定'
-		: `已吸附附近起音 ${fmtTime(ref.beatAnchorSec!)}`}（目前共 ${ref.beatAnchorSecs.length} 個錨點）`);
+		? anchorCandidates.length ? '紅線附近起音皆不符合目前邊界過渡或起音峰值斜率下限，暫以紅線錨定' : '紅線左右 0.5 秒內未找到明確起音，暫以紅線錨定'
+		: `已吸附附近起音 ${fmtTime(ref.beatAnchorSec!)}；錨點可信 ${calibrationScore!.toFixed(2)}，後續確認參考 ${calibratedThreshold.toFixed(2)}`}（目前共 ${ref.beatAnchorSecs.length} 個錨點）`);
 });
 clearBeatButton.addEventListener('click', () => {
 	const range = currentDetectionRange();
@@ -1860,11 +1916,37 @@ const tempoBpm = document.getElementById('tempo-bpm') as HTMLInputElement;
 const tempoMeter = document.getElementById('tempo-meter') as HTMLSelectElement;
 const tempoTolerance = document.getElementById('tempo-tolerance') as HTMLInputElement;
 const onsetProminence = document.getElementById('onset-prominence') as HTMLInputElement;
+const referenceGrabRiseDb = document.getElementById('reference-grab-rise-db') as HTMLInputElement;
 const beatConfirmation = document.getElementById('beat-confirmation') as HTMLInputElement;
 const referenceInstrumentProfile=document.getElementById('reference-instrument-profile') as HTMLSelectElement;
-referenceInstrumentProfile.addEventListener('change',()=>hint(referenceInstrumentProfile.value==='rhythm'
-	?'參考拍點模式：節奏樂器，優先快速且明顯的瞬間起音'
-	:'參考拍點模式：旋律樂器，同時評估較慢、較小的音量上升'));
+const melodyRiseMs=document.getElementById('melody-rise-ms') as HTMLInputElement;
+const rhythmRiseMs=document.getElementById('rhythm-rise-ms') as HTMLInputElement;
+const safeRiseMs=(value: unknown, fallback: number) => typeof value === 'number' && Number.isFinite(value)
+	? Math.round(Math.max(32,Math.min(500,value))) : fallback;
+function restoreRiseTimes(settings: BackgroundSettings) {
+	melodyRiseMs.value=String(safeRiseMs(settings.melodyRiseMs,130));
+	rhythmRiseMs.value=String(safeRiseMs(settings.rhythmRiseMs,32));
+}
+try {
+	const saved=JSON.parse(localStorage.getItem('wipitch.onset-rise-times') ?? '{}');
+	if(saved && typeof saved === 'object') restoreRiseTimes(saved);
+} catch { /* Keep defaults if local preferences are unavailable. */ }
+for(const input of [melodyRiseMs,rhythmRiseMs]) input.addEventListener('change',()=>{
+	input.value=String(safeRiseMs(input.value === '' ? undefined : Number(input.value),input===melodyRiseMs?130:32));
+	try { localStorage.setItem('wipitch.onset-rise-times',JSON.stringify({
+		melodyRiseMs:Number(melodyRiseMs.value),rhythmRiseMs:Number(rhythmRiseMs.value),
+	})); } catch { /* Project saving remains available. */ }
+	hint('起音上升時間已設定；重新分析參考音軌後生效');
+});
+const referenceHarmonyEnabled=document.getElementById('reference-harmony-enabled') as HTMLInputElement;
+const defaultGrabRiseDb = (profile: string) => profile === 'rhythm' ? 12 : 6;
+referenceInstrumentProfile.addEventListener('change',()=>{
+	const rhythm = referenceInstrumentProfile.value === 'rhythm';
+	referenceGrabRiseDb.value = String(defaultGrabRiseDb(referenceInstrumentProfile.value));
+	hint(rhythm
+		?'參考拍點模式：節奏樂器；抓拍最低峰值差預設 12dB，依邊界過渡換算最低斜率'
+		:'參考拍點模式：旋律樂器；抓拍最低峰值差預設 6dB，依邊界過渡換算最低斜率');
+});
 tempoBpm.addEventListener('change', rebuildReferenceBars);
 tempoMeter.addEventListener('change', rebuildReferenceBars);
 tempoTolerance.addEventListener('change', () => {
@@ -1874,6 +1956,12 @@ tempoTolerance.addEventListener('change', () => {
 onsetProminence.addEventListener('change', () => {
 	const value = Math.max(0.5, Math.min(3, Number(onsetProminence.value) || 0.65));
 	onsetProminence.value = value.toFixed(2);
+});
+referenceGrabRiseDb.addEventListener('change', () => {
+	const value = Math.max(0, Math.min(80, Number(referenceGrabRiseDb.value) || 0));
+	referenceGrabRiseDb.value = String(Math.round(value));
+	const transition = curves?.rampSec.pitch ?? .1;
+	hint(`抓拍最低峰值差：${Math.round(value)}dB；目前 ${Math.round(transition*1000)}ms 邊界的最低要求為 ${minimumGrabSlopeDbPerSec(value,transition).toFixed(0)} dB/s`);
 });
 beatConfirmation.addEventListener('change', () => {
 	const value = Math.max(0.3, Math.min(0.9, Number(beatConfirmation.value) || 0.58));
@@ -1885,13 +1973,12 @@ function rebuildReferenceBars() {
 	referenceVirtualBarStarts = [];
 	referenceBeatsCommitted = false;
 	syncedReferenceRhythm = null;
-	averageBpmOutput.hidden = true;
-	averageBpmOutput.textContent = '';
+	presentation.setReferenceAverageBpm(null);
 	const range = currentDetectionRange();
 	const rangeAnchor = referenceAnchorInRange(range);
 	ref.beatAnchorSec = rangeAnchor;
-	document.getElementById('ref-beat-status')!.textContent = !ref.name ? '尚未載入參考音軌'
-		: `${referenceBeatRecords.length ? `已記錄 ${referenceBeatRecords.length} 拍 · ` : ''}${ref.beatAnchorSecs.length ? `${ref.beatAnchorSecs.length} 個錨點` : '尚未錨定'}${rangeAnchor === null ? '' : ' · BPM 預覽'}`;
+	setReferenceStatus(!ref.name ? '尚未載入參考音軌'
+		: `${referenceBeatRecords.length ? `已記錄 ${referenceBeatRecords.length} 拍 · ` : ''}${ref.beatAnchorSecs.length ? `${ref.beatAnchorSecs.length} 個錨點` : '尚未錨定'}${rangeAnchor === null ? '' : ' · BPM 預覽'}`);
 	if (!referenceCache || rangeAnchor === null || !range
 		|| hasReferenceBeatsInRange(referenceBeatRecords, range)) { syncReferenceButton(); return; }
 	const bpm = Number(tempoBpm.value);
@@ -1922,6 +2009,8 @@ async function analyzeReferenceTrack(): Promise<boolean> {
 	tempoTolerance.value = String(tolerancePercent);
 	const prominenceThreshold = Math.max(0.5, Math.min(3, Number(onsetProminence.value) || 0.65));
 	const confirmationThreshold = Math.max(0.3, Math.min(0.9, Number(beatConfirmation.value) || 0.58));
+	const anchorCalibration = referenceAnchorCalibrationInRange(range);
+	const effectiveConfirmationThreshold = calibratedBeatConfirmationThreshold(anchorCalibration?.score, confirmationThreshold);
 	onsetProminence.value = prominenceThreshold.toFixed(2);
 	beatConfirmation.value = confirmationThreshold.toFixed(2);
 	const audio = referenceCache.mono16k.slice(Math.ceil(a * 16000), Math.floor(b * 16000));
@@ -1934,12 +2023,23 @@ async function analyzeReferenceTrack(): Promise<boolean> {
 	try {
 		task.update('分析參考音軌節拍');
 		const rhythm=await detectLibrosaRhythm({audio,anchorSec:anchorSec-offset-a,bpm:rough,meter,
-			bpmTolerance:tolerancePercent/100,onsetProminence:prominenceThreshold,confirmationThreshold,
-			instrumentProfile:referenceInstrumentProfile.value==='rhythm'?'rhythm':'melody'});
+			bpmTolerance:tolerancePercent/100,onsetProminence:prominenceThreshold,confirmationThreshold:effectiveConfirmationThreshold,
+			instrumentProfile:referenceInstrumentProfile.value==='rhythm'?'rhythm':'melody',
+			riseTimeMs: referenceInstrumentProfile.value==='rhythm'
+				? safeRiseMs(Number(rhythmRiseMs.value),32) : safeRiseMs(Number(melodyRiseMs.value),130)});
 		task.update('分析每拍和弦');
 		const beatTimes=(rhythm.beatTimesSec?.length ? rhythm.beatTimesSec
 			: referenceBeatGrid(rhythm.barStartsSec,rhythm.bpm,meter).map(marker=>marker.time))
 			.filter(time=>time>=0&&time<audio.length/16000);
+		const grabRiseDb = Math.max(0, Number(referenceGrabRiseDb.value) || 0);
+		const transitionSec = curves?.rampSec.pitch ?? .1;
+		const grabSlope = minimumGrabSlopeDbPerSec(grabRiseDb, transitionSec);
+		const analyzedAnchorLocal = anchorSec - offset - a;
+		const slopeVirtual = beatsBelowPeakSlope(audio, 16000,
+			beatTimes.filter(time => Math.abs(time - analyzedAnchorLocal) > .005), transitionSec, grabRiseDb);
+		rhythm.virtualBeatTimesSec = [...new Set([...(rhythm.virtualBeatTimesSec ?? []), ...slopeVirtual])].sort((x,y)=>x-y);
+		rhythm.virtualBarStartsSec = [...new Set([...(rhythm.virtualBarStartsSec ?? []),
+			...rhythm.barStartsSec.filter(bar => slopeVirtual.some(time => Math.abs(time - bar) < .005))])].sort((x,y)=>x-y);
 		const harmony=await detectLibrosaBeatHarmony(audio,16000,beatTimes,60/rhythm.bpm);
 		if(harmony)rhythm.beatHarmony=harmony;
 		if (generation !== rhythmGeneration) return false;
@@ -1957,11 +2057,10 @@ async function analyzeReferenceTrack(): Promise<boolean> {
 		lastReferenceAnalysisRange = range;
 		commitReferenceBeatRecords();referenceBeatsCommitted=referenceBeatRecords.length>0;
 		const average = averageBarBpm(referenceBarStarts, rhythm.bpm, meter);
-		averageBpmOutput.textContent = average === null
+		presentation.setReferenceAverageBpm(average === null
 			? `初始 BPM ${rhythm.bpm.toFixed(1)}`
-			: `範圍平均 BPM ${average.toFixed(1)}`;
-		averageBpmOutput.hidden = false;
-		document.getElementById('ref-beat-status')!.textContent = `已分析 · BPM ±${tolerancePercent}% · 突出 ${prominenceThreshold.toFixed(2)} · 確認 ${confirmationThreshold.toFixed(2)} · ${referenceBarStarts.length} 個小節起點 · ${referenceVirtualBarStarts.length} 個虛擬拍點`;
+			: `範圍平均 BPM ${average.toFixed(1)}`);
+		setReferenceStatus(`已分析 · BPM ±${tolerancePercent}% · 抓拍斜率 ≥${grabSlope.toFixed(0)} dB/s · 突出 ${prominenceThreshold.toFixed(2)} · 確認 ${effectiveConfirmationThreshold.toFixed(2)}${anchorCalibration ? `（錨點 ${anchorCalibration.score.toFixed(2)} × 設定 ${confirmationThreshold.toFixed(2)}）` : ''} · ${referenceBarStarts.length} 個小節起點 · ${rhythm.virtualBeatTimesSec.length} 個虛擬拍點`);
 		hint(`參考音軌分析完成：${rhythm.bpm} BPM・${referenceBarStarts.length} 個小節起點・${referenceBeatRecords.filter(row=>row.chord).length} 筆和弦`);
 		return true;
 	} catch (error) {
@@ -1986,6 +2085,7 @@ const referenceControls = new ReferenceTrackControlsView(document.getElementById
 		const shift = offsetSec - ref.offsetSec;
 		ref.offsetSec = offsetSec;
 		ref.beatAnchorSecs = ref.beatAnchorSecs.map(anchor => anchor + shift);
+		ref.beatAnchorCalibrations = ref.beatAnchorCalibrations.map(item => ({ ...item, timeSec: item.timeSec + shift }));
 		ref.beatAnchorSec = referenceAnchorInRange(currentDetectionRange()) ?? ref.beatAnchorSecs.at(-1) ?? null;
 		referenceBeatRecords = shiftReferenceBeats(referenceBeatRecords, shift);
 		if (syncedReferenceRhythm) syncedReferenceRhythm = { ...syncedReferenceRhythm,
@@ -2003,6 +2103,7 @@ const referenceControls = new ReferenceTrackControlsView(document.getElementById
 		hint(`參考音軌 offset ${Math.round(ref.offsetSec * 1000)}ms`);
 	},
 });
+referenceControlsReady = true;
 
 function applyRefToPlayer() {
 	player.setBackgroundGain(ref.muted ? 0 : Math.pow(10, ref.gainDb / 20));
@@ -2015,24 +2116,33 @@ function applyRefToPlayer() {
 function syncRefUi() {
 	referenceControls.render(ref);
 	syncReferenceButton();
-	anchorButton.classList.toggle('set', ref.beatAnchorSecs.length > 0);
+	presentation.patch({ referenceAnchored: ref.beatAnchorSecs.length > 0 });
 }
 function syncReferenceButton() {
 	const range = currentDetectionRange();
 	const rangeAnchor=referenceAnchorInRange(range);
 	syncButton.disabled = !ref.name || !referenceCache || workState.isBusy || !range || rangeAnchor===null || hasReferenceBeatsInRange(referenceBeatRecords,range);
-	anchorButton.disabled = !ref.name || !referenceCache || workState.blocksEditing || !range;
+	anchorButton.disabled = !ref.name || !referenceCache || workState.blocksEditing;
 	clearBeatButton.disabled = !ref.name || !referenceCache || workState.blocksEditing || !range || !hasReferenceBeatMarkers(range);
 	anchorButton.title = !ref.name || !referenceCache ? '請先載入參考音軌' : workState.blocksEditing ? '請等待目前前景工作完成'
-		: !range ? '請先在檢測列標示範圍' : '在播放紅線附近新增錨點；若範圍已有拍點，先清除整個範圍再重新錨定';
+		: !range ? '在播放紅線附近新增錨點；未設定檢測範圍時會採用選區或目前畫面' : '在播放紅線附近新增錨點；若範圍已有拍點，先清除整個範圍再重新錨定';
 	clearBeatButton.title = !ref.name || !referenceCache ? '請先載入參考音軌' : workState.blocksEditing ? '請等待目前前景工作完成'
 		: !range ? '請先在檢測列標示範圍' : hasReferenceBeatMarkers(range) ? '清除目前檢測範圍內所有節拍標記與錨點' : '目前檢測範圍沒有節拍標記';
 	tempoBpm.disabled = workState.isBusy;
 	tempoMeter.disabled = workState.isBusy;
 	tempoTolerance.disabled = workState.isBusy;
 	referenceInstrumentProfile.disabled=workState.isBusy;
+	melodyRiseMs.disabled=workState.isBusy;
+	rhythmRiseMs.disabled=workState.isBusy;
 	onsetProminence.disabled = workState.isBusy;
 	beatConfirmation.disabled = workState.isBusy;
+	referenceHarmonyEnabled.disabled = workState.isBusy;
+	referenceGrabRiseDb.disabled = workState.isBusy;
+	pitchCalibrationButton.disabled = !ref.name || !referenceCache || workState.isBusy || !selection || selection.end <= selection.start || aiRegions.length > 0;
+	pitchCalibrationButton.title = !ref.name || !referenceCache ? '請先載入參考音軌'
+		: aiRegions.length ? '請先完成目前 AI 修音工作'
+		: !selection ? '請先直接在參考音軌拖曳框選音高清楚的範圍'
+		: '分析參考音軌選取範圍，將所得基準音高套用到鋼琴鍵與 AI 修正';
 	syncButton.title = !ref.name || !referenceCache ? '請先載入參考音軌' : workState.isBusy ? '請等待目前工作完成' : !range ? '請先設定檢測範圍' : rangeAnchor===null ? '請先在目前範圍設定錨點' : hasReferenceBeatsInRange(referenceBeatRecords,range) ? '目前範圍已有節拍；請先清除後再分析' : '分析目前檢測範圍的參考音軌節拍與和弦';
 }
 
@@ -2041,7 +2151,10 @@ async function loadReference(file: File) {
 	if (!progress) { hint('目前工作尚未完成，請稍後載入參考音軌。'); return; }
 	hint(`載入參考音軌 ${file.name}…`);
 	try {
-		let restoredBeatState = false;
+		const replacingReference = !!ref.name;
+		const preservedBeatCount = referenceBeatRecords.length;
+		const preservedChordCount = referenceBeatRecords.filter(row => row.chord).length;
+		let restoredBeatState = replacingReference && (referenceBarStarts.length > 0 || referenceBeatRecords.length > 0);
 		const audio = await decodeAudio(file, (stage, fraction) => progress.update(`參考音軌：${stage}`, fraction));
 
 		player.setBackground(audio.channels, audio.sampleRate);
@@ -2049,18 +2162,23 @@ async function loadReference(file: File) {
 		refAudio = { channels: audio.channels, sampleRate: audio.sampleRate };
 		referenceCache = createReferenceCache(audio.channels, audio.sampleRate);
 		++rhythmGeneration;
-		referenceBarStarts = [];
-		referenceVirtualBarStarts = [];
-		referenceBeatRecords = [];
-		referenceBeatsCommitted = false;
-		lastReferenceAnalysisRange = null;
-			ref.name = audio.name;
-			ref.fileSize = file.size;
-			ref.lastModified = file.lastModified;
-		ref.beatAnchorSec = null;
-		ref.beatAnchorSecs = [];
-		syncedReferenceRhythm = null;
-			if (pendingRefSettings && pendingRefSettings.name === audio.name
+		// 第一次載入才建立空白分析狀態。更換參考音檔時，時間軸上的錨點、拍點、
+		// 已抓取和弦與分析參數是使用者已確認的成果，因此原樣保留。
+		if (!replacingReference) {
+			referenceBarStarts = [];
+			referenceVirtualBarStarts = [];
+			referenceBeatRecords = [];
+			referenceBeatsCommitted = false;
+			lastReferenceAnalysisRange = null;
+			ref.beatAnchorSec = null;
+			ref.beatAnchorSecs = [];
+			ref.beatAnchorCalibrations = [];
+			syncedReferenceRhythm = null;
+		}
+		ref.name = audio.name;
+		ref.fileSize = file.size;
+		ref.lastModified = file.lastModified;
+		if (!replacingReference && pendingRefSettings && pendingRefSettings.name === audio.name
 				&& (pendingRefSettings.fileSize === undefined || pendingRefSettings.fileSize === file.size)
 				&& (pendingRefSettings.lastModified === undefined || pendingRefSettings.lastModified === file.lastModified)) {
 			ref.gainDb = pendingRefSettings.gainDb;
@@ -2076,8 +2194,12 @@ async function loadReference(file: File) {
 			if (pendingRefSettings.tempoMeter) tempoMeter.value = pendingRefSettings.tempoMeter;
 			if (pendingRefSettings.tempoTolerancePercent) tempoTolerance.value = String(pendingRefSettings.tempoTolerancePercent);
 			if (pendingRefSettings.instrumentProfile==='rhythm'||pendingRefSettings.instrumentProfile==='melody') referenceInstrumentProfile.value=pendingRefSettings.instrumentProfile;
+			restoreRiseTimes(pendingRefSettings);
 			if (pendingRefSettings.onsetProminenceThreshold) onsetProminence.value = String(pendingRefSettings.onsetProminenceThreshold);
+			if (pendingRefSettings.referenceGrabRiseDb !== undefined) referenceGrabRiseDb.value = String(pendingRefSettings.referenceGrabRiseDb);
 			if (pendingRefSettings.beatConfirmationThreshold) beatConfirmation.value = String(pendingRefSettings.beatConfirmationThreshold);
+			if (pendingRefSettings.referenceHarmonyEnabled !== undefined) referenceHarmonyEnabled.checked = pendingRefSettings.referenceHarmonyEnabled;
+			applyReferenceTuning(pendingRefSettings.referenceTuningCents ?? 0);
 			if (ref.beatAnchorSec !== null && referenceBarStarts.length) syncedReferenceRhythm = {
 				bpm: Number(tempoBpm.value), meter: tempoMeter.value, anchorSec: ref.beatAnchorSec,
 				barStartsSec: [...referenceBarStarts], virtualBarStartsSec: [...referenceVirtualBarStarts],
@@ -2087,13 +2209,16 @@ async function loadReference(file: File) {
 		applyRefToPlayer();
 		progress.finish('參考音軌讀取完成');
 		if (restoredBeatState) {
-			document.getElementById('ref-beat-status')!.textContent = `已還原 ${referenceBeatRecords.length} 拍 · ${referenceVirtualBarStarts.length} 個虛擬拍點`;
+			setReferenceStatus(`${replacingReference ? '已保留' : '已還原'} ${referenceBeatRecords.length} 拍 · ${referenceVirtualBarStarts.length} 個虛擬拍點`);
 			syncRefUi();
 		} else rebuildReferenceBars();
 		const mainDur = outDuration();
+		const preservation = replacingReference
+			? `；已保留 ${preservedBeatCount} 個拍點與 ${preservedChordCount} 筆和弦`
+			: '';
 		hint(source && Math.abs(audio.duration - mainDur) > 0.5
-			? `參考音軌 ${fmtTime(audio.duration)} / 主唱 ${fmtTime(mainDur)}，長度不同，可能要調 offset`
-			: `已載入參考音軌 ${audio.name}`);
+			? `參考音軌 ${fmtTime(audio.duration)} / 主音檔 ${fmtTime(mainDur)}，長度不同，可能要調 offset${preservation}`
+			: `${replacingReference ? '已更換' : '已載入'}參考音軌 ${audio.name}${preservation}`);
 	} catch (e) {
 		hint(`解不開參考音檔：${(e as Error).message}`);
 		progress.finish(`參考音軌讀取失敗：${(e as Error).message}`, true);
@@ -2117,6 +2242,8 @@ function removeReference(showHint = true) {
 	ref.offsetSec = 0;
 	ref.beatAnchorSec = null;
 	ref.beatAnchorSecs = [];
+	ref.beatAnchorCalibrations = [];
+	applyReferenceTuning(0);
 	syncedReferenceRhythm = null;
 	pendingRefSettings = null;
 	rebuildReferenceBars();
@@ -2186,11 +2313,11 @@ const aiOverlay = new AIRegionOverlay(document.getElementById('pianoroll-wrap')!
    region.edited=region.adjusted.some((v,i)=>Math.abs(v-region.ai[i])>1e-6)||region.adjustedFormant.some((v,i)=>Math.abs(v-region.aiFormant[i])>1e-6);
    region.feedbackType=region.edited?'adjusted':undefined;
   }
-  else{resetAIRegionToAI(region);region.feedbackType='rejected';}
+  else{const negative=region.feedbackType==='not-needed'?'not-needed':'rejected';resetAIRegionToAI(region);region.feedbackType=negative;}
   selBase=selection?curves.clone():null;sessionPushed=false;resetParams();
   player.setAudio(renderer.rendered,renderer.sampleRate);
   task.finish('AI 區域已更新');
- } catch(error){task.finish(String(error),true);aiToolbar.setStatus(String(error));}
+ } catch(error){task.finish(String(error),true);setAIStatus(String(error));}
  finally{aiPreviewCurves=null;task.finish('AI 區域更新結束');}
 },(region,enabled,offset,formantOffset)=>{
  if(!region||!curves){aiPreviewCurves=null;return;}
@@ -2202,15 +2329,16 @@ async function completeAIReview() {
 	 if(!curves || !trainingAsset || workState.isBusy)return false;
  if(!aiReview){
   const count=aiRegions.length;aiRegions=[];aiOverlay.clear();syncAIControls();
-  trainingStatus.textContent=`已清除檢測檔案載入的 ${count} 個黃框；這些黃框沒有本次工作階段音訊，因此不建立訓練資料`;
+  setTrainingStatus(`已清除檢測檔案載入的 ${count} 個黃框；這些黃框沒有本次工作階段音訊，因此不建立訓練資料`);
 	  return true;
  }
 	 const task=workState.tryBegin('render','整理 AI 修正回饋');if(!task)return false;
 	 let completed=false;
  try {
   for(const region of aiRegions)syncAIRegion(region,curves);
-  // 不從曲線差異推測使用者意圖；只保存黃框互動明確留下的分類。
-  const feedback=reviewedAIRegions(aiRegions),untouched=aiRegions.length-feedback.length;let rejectedSaved=0,adjustedStaged=0,skipped=0;
+  // 按下「完成工作」代表使用者完成逐區審核；未操作且仍保留 AI 提案的黃框記為直接接受。
+  for(const region of aiRegions)if(!region.feedbackType)region.feedbackType='accepted';
+  const feedback=reviewedAIRegions(aiRegions);let acceptedSaved=0,rejectedSaved=0,notNeededSaved=0,adjustedStaged=0,skipped=0;
   for(const region of feedback){
    const range={start:toOut(Curves.frameToTime(region.from)),end:toOut(Curves.frameToTime(region.to))};
    if(range.end-range.start>5){skipped++;continue;}
@@ -2218,14 +2346,14 @@ async function completeAIReview() {
    const reviewSource=aiReview.sources.get(region.id)??aiReview.runs.find(run=>rangesOverlap(run.input.range,range))??aiReview.runs.at(-1);
    if(!reviewSource){skipped++;continue;}
    const {input,keyLabel,proposal}=reviewSource;
-   task.update(`保存 AI 修正回饋 ${rejectedSaved+adjustedStaged+1}/${feedback.length}`);
+   task.update(`保存 AI 修正回饋 ${acceptedSaved+rejectedSaved+notNeededSaved+adjustedStaged+1}/${feedback.length}`);
    const sr=renderer.sampleRate;
    const feedbackType=region.feedbackType!;
    const pair=await prepareTrainingPair({before:proposal,after:curves,beforeAudio:audio.channels,
     afterAudio:renderer.rendered.map(c=>c.slice(Math.round(audio.start*sr),Math.round(audio.end*sr))),
     midi:pitchMidi!,voiced:curveVoiced!,start:audio.start,end:audio.end,sampleRate:sr,
     key:KEY_OPTIONS.find(k=>k.id===(region.feedbackKey?.value ?? input.key.id))??null,
-    metadata:{asset:trainingAsset,operation:feedbackType==='adjusted'?'AI 修正後人工調整':'取消 AI 修正',editRange:range,
+    metadata:{asset:trainingAsset,operation:feedbackType==='adjusted'?'AI 修正後人工調整':feedbackType==='accepted'?'直接接受 AI 修正':feedbackType==='not-needed'?'不需修改':'取消 AI 修正',editRange:range,
      keySelection:region.feedbackKey ?? {value:input.key.id,label:keyLabel},
      aiKey:input.key,aiKeyLabel:keyLabel,feedbackType,
      correctionKind:region.kind,aiLevel:input.level,manualOffset:region.offset,
@@ -2234,39 +2362,42 @@ async function completeAIReview() {
      detectionRange:input.range,selection:range}});
    pair.metadata.recordId=region.recordId;
    if(feedbackType==='adjusted'){await stageTrainingPair(pair);adjustedStaged++;}
-   else{await storeRejectedTrainingPair(pair);rejectedSaved++;}
+   else{
+    await storeTrainingFeedbackPair(pair);
+    if(feedbackType==='accepted')acceptedSaved++;else if(feedbackType==='not-needed')notNeededSaved++;else rejectedSaved++;
+   }
    // Completed records are finalized individually, so retries cannot reuse stale feedback.
    aiRegions=aiRegions.filter(r=>r.id!==region.id);aiOverlay.clear();
   }
   aiRegions=[];aiReview=null;aiOverlay.clear();
-  trainingStatus.textContent=feedback.length
-   ? `取消修正已正式保存 ${rejectedSaved} 筆；人工調整已暫存 ${adjustedStaged} 筆；未操作黃框 ${untouched} 筆不記錄${skipped?`；略過 ${skipped} 筆（超過 5 秒或無可用音訊）`:''}${adjustedStaged?'，匯出 WAV 時保存人工調整資料':''}`
-   : `沒有取消勾選或人工重新調整的黃框；${untouched} 筆未操作黃框不建立訓練記錄`;
+  setTrainingStatus(feedback.length
+   ? `直接接受 ${acceptedSaved} 筆、取消修正 ${rejectedSaved} 筆、不需修改 ${notNeededSaved} 筆已正式保存；人工調整已暫存 ${adjustedStaged} 筆${skipped?`；略過 ${skipped} 筆（超過 5 秒或無可用音訊）`:''}${adjustedStaged?'，匯出 WAV 時保存人工調整資料':''}`
+   : '本次沒有可保存的 AI 回饋');
   task.finish('AI 修正標示已取消，聲音保留目前狀態');
 	  completed=true;
-	 }catch(error){task.finish(String(error),true);trainingStatus.textContent=`回饋保存失敗，黃框保留供重試：${String(error)}`;}
+	 }catch(error){task.finish(String(error),true);setTrainingStatus(`回饋保存失敗，黃框保留供重試：${String(error)}`);}
  finally{task.finish('AI 回饋工作結束');}
 	 return completed;
 }
 
 const aiSettings = new AISettingsView(document.getElementById('ai-settings-dialog') as HTMLDialogElement, () => {
-	aiToolbar.setService(aiSettings.label);
-		aiToolbar.setStatus(aiSettings.ready ? '設定已套用；調整程度後按 AI 修正' : aiSettings.label);
+	presentation.setAIService(aiSettings.label);
+		setAIStatus(aiSettings.ready ? '設定已套用；調整程度後按 AI 修正' : aiSettings.label);
 		updateAIStrengthText();
 		syncAIControls();
 });
-aiToolbar.setService(aiSettings.label);
+presentation.setAIService(aiSettings.label);
 void (async () => {
 	aiSettings.setBuiltinAIState(false, '正在檢查本機訓練資料');
 	try {
 		const result = await updateBuiltinAIModel();
 		const counts = result.model.counts;
-		aiSettings.setBuiltinAIState(true, `${counts.used} 筆可用${result.updated ? '，模型已更新' : '，模型為最新'}`);
-		if (aiSettings.settings.provider === 'builtin-ai') aiToolbar.setStatus(`內建 AI 已就緒：手動 ${counts.manual}、拒絕 ${counts.rejected}、再次調整 ${counts.adjusted}，實際採用 ${counts.used} 筆`);
+		aiSettings.setBuiltinAIState(true, `訓練 ${counts.training} 筆、評測 ${counts.evaluation} 筆${result.updated ? '，模型已更新' : '，模型為最新'}`);
+		if (aiSettings.settings.provider === 'builtin-ai') setAIStatus(`內建 AI 已就緒：手動 ${counts.manual}、直接接受 ${counts.accepted}、取消 ${counts.rejected}、不需修改 ${counts.notNeeded}、再次調整 ${counts.adjusted}；訓練 ${counts.training}、評測 ${counts.evaluation}`);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		aiSettings.setBuiltinAIState(false, `無法使用：${message}`);
-		if (aiSettings.settings.provider === 'builtin-ai') aiToolbar.setStatus(`內建 AI 無法使用：${message}`);
+		if (aiSettings.settings.provider === 'builtin-ai') setAIStatus(`內建 AI 無法使用：${message}`);
 	}
 })();
 const aiFlow = new AICorrectionFlow({
@@ -2310,10 +2441,10 @@ async function discardAICorrection() {
 		curves=target;manualBaseline=target.clone();history.truncate(aiReview.historyDepth);
 		aiRegions=[];aiReview=null;aiOverlay.clear();clearSelection();selectedAnchors.clear();
 		player.setAudio(renderer.rendered,renderer.sampleRate);resetParams();syncToolbar();
-		aiToolbar.setStatus('已放棄 AI 修改，整個音頻已回復到 AI 調音前；參考節拍與和弦保留不變');
+		setAIStatus('已放棄 AI 修改，整個音頻已回復到 AI 調音前；參考節拍與和弦保留不變');
 		hint('已放棄 AI 修改，整個音頻已回復到 AI 調音前；參考節拍與和弦保留不變');
 		task.finish('AI 修改已取消');
-	}catch(error){const message=`放棄 AI 修改失敗：${error instanceof Error?error.message:String(error)}`;aiToolbar.setStatus(message);task.finish(message,true);}
+	}catch(error){const message=`放棄 AI 修改失敗：${error instanceof Error?error.message:String(error)}`;setAIStatus(message);task.finish(message,true);}
 	finally{task.finish('放棄 AI 修改工作結束');syncAIControls();}
 }
 function cancelAICorrection() { if (aiFlow.cancel()) aiToolbar.setCancelDisabled(true); }
@@ -2338,7 +2469,7 @@ function syncAIControls() {
 	aiToolbar.setControls({
 		disabled: locked,
 		correct: correctDisabled,
-		correctTitle: locked ? '請等待目前工作完成' : !aiReady ? '主音檔音高分析尚未完成' : !aiSettings.ready ? '請先完成 AI 設定' : !editorOptions.keyValue ? '請先選擇 Key（不能是全部音）' : !range || range.end <= range.start ? '請先在檢測列標示範圍' : conflict==='yellow' ? '此檢測範圍已有黃框；請改選尚未檢測的範圍' : '只分析主要音頻並產生黃框；不會執行參考音軌分析',
+		correctTitle: locked ? '請等待目前工作完成' : !aiReady ? '主音檔音高分析尚未完成' : !aiSettings.ready ? '請先完成設定' : !editorOptions.keyValue ? '請先選擇 Key（不能是全部音）' : !range || range.end <= range.start ? '請先在檢測列標示範圍' : conflict==='yellow' ? '此檢測範圍已有黃框；請改選尚未檢測的範圍' : '只分析主要音頻並產生黃框；不會執行參考音軌分析',
 		discard: locked || !aiReady || !aiReview || !aiRegions.length,
 		discardTitle: aiRegions.length ? '放棄本次 AI 修音及黃框內人工調整；參考節拍與和弦不受影響' : '目前沒有可取消的 AI 修改',
 		complete: locked || !aiRegions.length,
@@ -2355,7 +2486,7 @@ async function startAICorrection() {
 	const conflict=aiDetectionConflict(range);
 	if(conflict){
 		const message='檢測範圍已有黃框；請改選沒有黃框的範圍';
-		aiToolbar.setStatus(message);hint(message);syncAIControls();return 'invalid' as const;
+		setAIStatus(message);hint(message);syncAIControls();return 'invalid' as const;
 	}
 	const sourceStart = curves.timeMap.outToSrc(range.start);
 	const sourceEnd = curves.timeMap.outToSrc(range.end);
@@ -2368,9 +2499,10 @@ async function startAICorrection() {
 	const outcome = await aiFlow.run({
 		curves, midi: pitchMidi, voiced: curveVoiced, key, range, segments,
 		level: aiToolbar.level, settings: aiSettings.settings, formantFollow: renderer.formantFollow,
+		referenceHarmonyEnabled: referenceHarmonyEnabled.checked,
 		referenceRhythm,
 	}, update => {
-		aiToolbar.setStatus(update.message);
+		setAIStatus(update.message);
 		aiToolbar.setCancelDisabled(!update.cancellable);
 	});
 	switch (outcome.status) {
@@ -2404,16 +2536,16 @@ async function startAICorrection() {
 			}
 			aiRegions.push(...newRegions);
 			clearSelection();setActiveLane('pitch');setTool('select');
-			aiToolbar.setStatus(`${settings.provider === 'rules' ? '傳統內建修正' : settings.provider === 'builtin-ai' ? '內建 AI 修正' : '外部 AI 修正'}完成：新增 ${newRegions.length} 個黃框（目前共 ${aiRegions.length} 個） · ${outcome.segmentCount} 個低音壓分段 · ${key.label} · ${level}/10 · ${fmtTime(range.start)}～${fmtTime(range.end)}`);
+			setAIStatus(`${settings.provider === 'rules' ? '傳統內建修正' : settings.provider === 'builtin-ai' ? '內建 AI 修正' : '外部 AI 修正'}完成：新增 ${newRegions.length} 個黃框（目前共 ${aiRegions.length} 個） · ${outcome.segmentCount} 個低音壓分段 · ${key.label} · ${level}/10 · ${fmtTime(range.start)}～${fmtTime(range.end)}`);
 			break;
 		}
 		case 'unchanged': {
-			aiToolbar.setStatus('沒有需要修正的穩定音符；不確定的音符保留原樣');
+			setAIStatus('沒有需要修正的穩定音符；不確定的音符保留原樣');
 			break;
 		}
 		case 'cancelled':
 		case 'failed':
-			aiToolbar.setStatus(outcome.message);
+			setAIStatus(outcome.message);
 			break;
 		case 'busy': break;
 	}
@@ -2428,7 +2560,7 @@ function commitReferenceBeatRecords() {
 		syncedReferenceRhythm.virtualBarStartsSec, syncedReferenceRhythm.beatHarmony,
 		syncedReferenceRhythm.beatTimesSec, syncedReferenceRhythm.virtualBeatTimesSec);
 	const chordCount = referenceBeatRecords.filter(row => referenceBeatInRange(row.timeSec, lastReferenceAnalysisRange!) && row.chord).length;
-	document.getElementById('ref-beat-status')!.textContent = `已記錄 ${referenceBeatRecords.length} 拍 · 本次 ${referenceBarStarts.length} 個小節起點 · ${chordCount} 拍和弦`;
+	setReferenceStatus(`已記錄 ${referenceBeatRecords.length} 拍 · 本次 ${referenceBarStarts.length} 個小節起點 · ${chordCount} 拍和弦`);
 }
 
 workState.subscribe(state => {
@@ -2437,12 +2569,13 @@ workState.subscribe(state => {
 	const ai = workState.has('ai');
 	aiToolbar.setBusy(ai);
 	// Keep playback available during ordinary rendering; all editing follows one policy.
-	el.stage.inert = state.blocksEditing;
+	presentation.patch({ stageInert: state.blocksEditing });
 	globalControls.setInert(state.blocksEditing);
 	inspector.setInert(state.blocksEditing);
 	headerPanel.setInert(ai);
 	headerPanel.setActions({
 		canOpenAudio: workState.canStart('load'),
+		audioLoaded: !!source,
 		canOpenProject: workState.canStart('project'),
 		canExport: !!source && !!curves && workState.canStart('export'),
 		canOverwrite: !!source && !!curves && !!sourceWritebackPath && workState.canStart('export'),
@@ -2450,6 +2583,7 @@ workState.subscribe(state => {
 	});
 	referenceControls.setDisabled(!workState.canStart('reference'));
 	syncAIControls();
+	applicationShell.render(presentation.snapshot);
 });
 
 const displayCoordinator = new DisplayCoordinator({
@@ -2458,6 +2592,7 @@ const displayCoordinator = new DisplayCoordinator({
   selectedAnchors, aiRegions, pitchMidi, beatAnchors: ref.beatAnchorSecs,
   barStarts: referenceBarStarts, virtualBarStarts: referenceVirtualBarStarts, bpm: Number(tempoBpm.value), meter: tempoMeter.value,
   analyzedBeats: referenceBeatsCommitted, beatRecords: ref.name ? referenceBeatRecords : [], locked: workState.isBusy,
+  referenceSlopeGuide: ref.name && curves ? { transitionSec: curves.rampSec.pitch, minimumRiseDb: Number(referenceGrabRiseDb.value) || 0 } : null,
  }),
  playback: player, waveform, referenceWaveform: refWave, pianoroll, aiOverlay,
  timeToX: time => view.timeToX(time),
@@ -2465,7 +2600,7 @@ const displayCoordinator = new DisplayCoordinator({
  setPosition: position => transport.setPosition(fmtTime(position)),
  followPosition: applyFollow,
  autoScrollDrag: autoScrollAnchorDrag,
- syncControls: () => { computeControl.sync(); syncAIControls(); },
+ syncControls: () => { applicationShell.render(presentation.snapshot); computeControl.sync(); syncAIControls(); },
  syncNavigation: () => { detectionBar.sync(); hbar.sync(); vbar.sync(); },
 });
 displayCoordinator.start();

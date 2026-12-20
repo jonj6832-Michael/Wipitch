@@ -3,10 +3,11 @@ import type { ReferenceRhythm } from './reference-cache';
 import { validateDecisions, type CorrectionNote, type CorrectionDecision } from '../model/auto-pitch';
 import type { KeySignature } from '../model/keys';
 import { builtinAIDecisions } from './builtin-ai';
+import { DEFAULT_AUDIO_DETECTION_SETTINGS, type AudioDetectionSettings } from '../model/audio-detection-settings';
 
 export type AIProvider = 'rules' | 'builtin-ai' | 'ollama' | 'openai';
-export interface AISettings { provider: AIProvider; baseUrl: string; model: string; apiKey: string }
-export const DEFAULT_AI_SETTINGS: AISettings = { provider: 'rules', baseUrl: 'http://localhost:11434', model: '', apiKey: '' };
+export interface AISettings { provider: AIProvider; baseUrl: string; model: string; apiKey: string; audio?: AudioDetectionSettings }
+export const DEFAULT_AI_SETTINGS: AISettings = { provider: 'rules', baseUrl: 'http://localhost:11434', model: '', apiKey: '', audio: { ...DEFAULT_AUDIO_DETECTION_SETTINGS } };
 
 export function endpoint(settings: AISettings, models = false): string {
 	const url = new URL(settings.baseUrl.trim());
@@ -59,8 +60,8 @@ export async function suggestCorrections(settings: AISettings, notes: Correction
 	signal: AbortSignal, progress: (done: number, total: number) => void, fetcher = fetch,
 	referenceRhythm?: ReferenceRhythm): Promise<CorrectionDecision[]> {
 	if (settings.provider === 'rules') return notes.map(n => ({ id: n.id, targetMidi: n.defaultTarget }));
-	if (settings.provider === 'builtin-ai') return validateDecisions({ decisions: builtinAIDecisions(notes) }, notes, key);
-	if (!settings.model.trim()) throw new Error('請先在 AI 設定填入模型名稱');
+	if (settings.provider === 'builtin-ai') return validateDecisions({ decisions: builtinAIDecisions(notes, settings.audio) }, notes, key);
+	if (!settings.model.trim()) throw new Error('請先在「設定」填入模型名稱');
 	endpoint(settings);
 	const batchSize = 24;
 	const total = Math.ceil(notes.length / batchSize);
@@ -79,7 +80,8 @@ export async function suggestCorrections(settings: AISettings, notes: Correction
 			{ role: 'user', content: JSON.stringify({ key: key.label, referenceRhythm, notes: batch.map(n => ({
 				id: n.id, correctionKind: n.kind ?? 'center', startSeconds: +(n.from * CURVE_HOP_SEC).toFixed(3), durationSeconds: +((n.to - n.from) * CURVE_HOP_SEC).toFixed(3),
 				centerMidi: +n.center.toFixed(3), spreadSemitones: +n.spread.toFixed(3), allowedTargets: n.targets,
-				referenceDirection: n.referenceDirection,
+				referenceDirection: n.referenceDirection, previousMidi:n.previousMidi, nextMidi:n.nextMidi,
+				melodyDirection:n.melodyDirection, voicedRatio:n.voicedRatio, vibratoCrossings:n.vibratoCrossings,
 			})) }) },
 		];
 		const common = { model: settings.model.trim(), messages, stream: false };

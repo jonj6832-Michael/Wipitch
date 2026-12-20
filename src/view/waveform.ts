@@ -9,8 +9,40 @@ import type { ViewState } from './viewstate';
 import type { Samples } from '../types';
 import { referenceBeatGrid } from '../model/reference-beat-grid';
 import type { ReferenceBeatRecord } from '../model/reference-beat-table';
+import { measureReferencePeakSlope, minimumGrabSlopeDbPerSec, type ReferencePeakSlope } from '../analysis/reference-peak-slope';
 
 const PEAK_SAMPLES = 256;
+
+/** 第一拍永遠使用紅色；其他拍才依虛擬／低信心狀態改色。 */
+export function referenceBeatMarkerColor(first: boolean, virtual = false, lowConfidence = false): string {
+	return first ? '#ff6b6b' : virtual || lowConfidence ? '#65d68c' : '#ffd54a';
+}
+
+export interface ReferenceSlopeGuide {
+	transitionSec: number;
+	minimumRiseDb: number;
+}
+
+export interface ReferenceSlopeGuideGeometry {
+	x0: number; y0: number; x1: number; y1: number;
+	riseDb: number;
+	label: string;
+	passes: boolean;
+}
+
+/** 將實測峰值 dB 映射到波形高度；−60dB 在底部、0dB 在頂部。 */
+export function referenceSlopeGuideGeometry(slope: ReferencePeakSlope, height: number,
+	timeToX: (timeSec: number) => number, transitionSec: number, minimumRiseDb = 0): ReferenceSlopeGuideGeometry | null {
+	if (!(height > 0) || !(transitionSec > 0)) return null;
+	const transitionMs = Math.round(transitionSec * 1000);
+	const minimumDbPerSec = minimumGrabSlopeDbPerSec(minimumRiseDb, transitionSec);
+	const passes = slope.dbPerSec >= minimumDbPerSec;
+	const label = `最低要求 ${minimumDbPerSec.toFixed(0)} dB/s · 實測 ${slope.dbPerSec.toFixed(0)} · ${transitionMs}ms`;
+	const centerY = height / 2;
+	const halfHeight = Math.min(height * .28, Math.max(8, Math.abs(slope.dbPerSec) / 12));
+	return { x0: timeToX(slope.start.timeSec), y0: centerY + halfHeight, x1: timeToX(slope.end.timeSec), y1: centerY - halfHeight,
+		riseDb: slope.riseDb, label, passes };
+}
 
 export class WaveformView {
 	private ctx: CanvasRenderingContext2D;
@@ -162,7 +194,8 @@ export class RefWaveformView {
 
 	draw(playhead: number, selection: { start: number; end: number } | null, loop: { start: number; end: number } | null,
 		beatAnchors: readonly number[] = [], barStarts: readonly number[] = [], virtualBarStarts: readonly number[] = [],
-		bpm = 120, meter = '4/4', analyzedBeats = false, beatRecords: readonly ReferenceBeatRecord[] = []) {
+		bpm = 120, meter = '4/4', analyzedBeats = false, beatRecords: readonly ReferenceBeatRecord[] = [],
+		slopeGuide: ReferenceSlopeGuide | null = null) {
 		const { canvas, ctx, view } = this;
 		const dpr = window.devicePixelRatio || 1;
 		const w = canvas.clientWidth, h = canvas.clientHeight;
@@ -204,7 +237,7 @@ export class RefWaveformView {
 		const drawBeat = (time: number, first: boolean, analyzed: boolean) => {
 			const x = view.timeToX(time);
 			if (x < -5 || x > w + 5) return;
-			ctx.fillStyle = analyzed && first ? '#ff6b6b' : '#ffd54a';
+			ctx.fillStyle = referenceBeatMarkerColor(analyzed && first);
 			const size = first ? 6 : 4;
 			ctx.beginPath(); ctx.moveTo(x, h - 2 - size * 2); ctx.lineTo(x - size, h - 2); ctx.lineTo(x + size, h - 2); ctx.closePath(); ctx.fill();
 		};
@@ -220,7 +253,7 @@ export class RefWaveformView {
 		};
 		const drawChord = (time: number, chord: string, first: boolean, lowConfidence = false, edited = false, virtual = false) => {
 			const x = view.timeToX(time);
-			const color = virtual||lowConfidence ? '#65d68c' : first ? '#ff6b6b' : '#ffd54a';
+			const color = referenceBeatMarkerColor(first, virtual, lowConfidence);
 			ctx.font = '600 12px system-ui';
 			ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
 			const width = ctx.measureText(chord).width + 8, height = 17, y = h - 11;
@@ -261,6 +294,27 @@ export class RefWaveformView {
 		}
 
 		const px = view.timeToX(playhead);
+		const measuredSlope = slopeGuide && this.mono
+			? measureReferencePeakSlope(this.mono, this.rate, playhead - this.offset, slopeGuide.transitionSec) : null;
+		const slope = measuredSlope ? referenceSlopeGuideGeometry(measuredSlope, h,
+			time => view.timeToX(time + this.offset), slopeGuide!.transitionSec, slopeGuide!.minimumRiseDb) : null;
+		if (slope && slope.x1 >= 0 && slope.x0 <= w) {
+			ctx.save();
+			ctx.strokeStyle = slope.passes ? '#ffd54a' : 'rgba(255, 213, 74, 0.55)'; ctx.fillStyle = ctx.strokeStyle; ctx.lineWidth = 3;
+			ctx.setLineDash(slope.passes ? [] : [6, 4]);
+			ctx.beginPath(); ctx.moveTo(slope.x0, slope.y0); ctx.lineTo(slope.x1, slope.y1); ctx.stroke();
+			ctx.setLineDash([]);
+			for (const [x, y] of [[slope.x0, slope.y0], [slope.x1, slope.y1]] as const) {
+				ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2); ctx.fill();
+			}
+			ctx.font = '600 11px system-ui'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+			const labelWidth = ctx.measureText(slope.label).width + 10;
+			const labelX = Math.max(2, Math.min(w - labelWidth - 2, slope.x1 + 7));
+			const labelY = Math.max(10, Math.min(h - 10, slope.y1));
+			ctx.fillStyle = 'rgba(16, 19, 24, 0.88)'; ctx.fillRect(labelX, labelY - 8.5, labelWidth, 17);
+			ctx.fillStyle = '#ffd54a'; ctx.fillText(slope.label, labelX + 5, labelY);
+			ctx.restore();
+		}
 		if (px >= 0 && px <= w) {
 			ctx.strokeStyle = '#ff6b6b';
 			ctx.lineWidth = 1;
